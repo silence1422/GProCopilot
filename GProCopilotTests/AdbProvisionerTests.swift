@@ -1,0 +1,134 @@
+import XCTest
+@testable import GProCopilot
+
+final class AdbProvisionerTests: XCTestCase {
+    func testSerialFormatting() {
+        XCTAssertEqual(AdbProvisioner.serial(forHost: "192.0.2.20"), "192.0.2.20:5555")
+        XCTAssertEqual(AdbProvisioner.serial(forHost: " 192.0.2.20 \n"), "192.0.2.20:5555")
+        XCTAssertEqual(AdbProvisioner.serial(forHost: "   "), "")
+    }
+
+    func testParsePackageVersionCode() {
+        let dump = """
+          Package [com.silencelee.gprocopilot.agent] (1234):
+            versionCode=14 minSdk=26 targetSdk=34
+            versionName=1.4.0
+        """
+        XCTAssertEqual(AdbProvisioner.parsePackageVersionCode(dump), 14)
+        XCTAssertNil(AdbProvisioner.parsePackageVersionCode("no version here"))
+    }
+
+    func testPairingResultParsing() {
+        let deviceId = String(repeating: "0123456789abcdef", count: 2)
+        XCTAssertEqual(
+            AdbProvisioner.parsePairingResult(
+                "Broadcasting: Intent { act=com.silencelee.gprocopilot.agent.IMPORT_PAIRING }\n"
+                + "Broadcast completed: result=1, data=\"OK:\(deviceId)\""),
+            deviceId)
+        // 未加引号的 result data 也接受（不同 Android 版本的输出差异）。
+        XCTAssertEqual(
+            AdbProvisioner.parsePairingResult("Broadcast completed: result=1, data=OK:\(deviceId)"),
+            deviceId)
+    }
+
+    func testPairingFailureParsing() {
+        XCTAssertNil(AdbProvisioner.parsePairingResult(
+            "Broadcast completed: result=0, data=\"ERR:invalid_pairing_file\""))
+        XCTAssertNil(AdbProvisioner.parsePairingResult("Broadcast completed: result=1, data=\"OK:short\""))
+        XCTAssertNil(AdbProvisioner.parsePairingResult("error: device offline"))
+        XCTAssertNil(AdbProvisioner.parsePairingResult(""))
+    }
+
+    func testTransportFailureDetection() {
+        XCTAssertTrue(AdbTransportFailure.matches("adb: device offline"))
+        XCTAssertTrue(AdbTransportFailure.matches("error: closed"))
+        XCTAssertTrue(AdbTransportFailure.matches("Connection refused"))
+        XCTAssertFalse(AdbTransportFailure.matches("Success"))
+    }
+
+    func testShutdownWithoutRunningAdbIsNoOp() {
+        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099")
+        provisioner.shutdown()
+    }
+
+    func testPairMonitorRestartsAgentAndWaitsForListenPort() throws {
+        let deviceId = String(repeating: "a1", count: 16)
+        var commands: [String] = []
+        var stopped = false
+        var restarted = false
+
+        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+            let joined = args.joined(separator: " ")
+            commands.append(joined)
+            if args.contains("get-state") {
+                return .init(output: "device\n", exitCode: 0)
+            }
+            if joined.contains("getprop ro.product.model") {
+                return .init(output: "MiTV-MFFU1\n", exitCode: 0)
+            }
+            if joined.contains("am broadcast") {
+                return .init(output: "Broadcast completed: result=1, data=\"OK:\(deviceId)\"\n", exitCode: 0)
+            }
+            if joined.contains("am force-stop") {
+                stopped = true
+                return .init(output: "", exitCode: 0)
+            }
+            if joined.contains("am start-foreground-service") {
+                restarted = true
+                return .init(output: "Starting service: ComponentInfo{...}\n", exitCode: 0)
+            }
+            if joined.contains("pidof ") {
+                if restarted { return .init(output: "9001\n", exitCode: 0) }
+                if stopped { return .init(output: "", exitCode: 0) }
+                return .init(output: "4071\n", exitCode: 0)
+            }
+            if joined.contains("/proc/net/tcp") {
+                let portHex = String(format: "%04X", Int(AgentIdentity.port))
+                return .init(
+                    output: "   6: 00000000000000000000000000000000:\(portHex) 00000000000000000000000000000000:0000 0A 00000000:00000000\n",
+                    exitCode: 0)
+            }
+            return .init(output: "", exitCode: 0)
+        }
+
+        let result = provisioner.pairMonitor(host: "192.0.2.42", package: AgentIdentity.package)
+        let credentials = try result.get()
+        XCTAssertEqual(credentials.deviceId, deviceId)
+        XCTAssertTrue(commands.contains { $0.contains("am force-stop \(AgentIdentity.package)") },
+                      "配对写入磁盘后应重启 Agent 进程以刷新内存 Token 缓存")
+        XCTAssertTrue(commands.contains { $0.contains("am start-foreground-service") },
+                      "force-stop 后应拉起 Agent 前台服务")
+        XCTAssertTrue(commands.contains { $0.contains("/proc/net/tcp") },
+                      "重启后应确认 Agent TCP 监听端口就绪")
+    }
+
+    func testPairMonitorFailsWhenAgentRestartFails() {
+        let deviceId = String(repeating: "b2", count: 16)
+        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+            let joined = args.joined(separator: " ")
+            if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+            if joined.contains("getprop ro.product.model") { return .init(output: "MiTV-MFFU1\n", exitCode: 0) }
+            if joined.contains("am broadcast") {
+                return .init(output: "Broadcast completed: result=1, data=\"OK:\(deviceId)\"\n", exitCode: 0)
+            }
+            if joined.contains("am start-foreground-service") {
+                return .init(output: "Error: Not found\n", exitCode: 1)
+            }
+            return .init(output: "", exitCode: 0)
+        }
+
+        let result = provisioner.pairMonitor(host: "192.0.2.42", package: AgentIdentity.package)
+        if case .success = result {
+            XCTFail("配对后重启 Agent 失败时不应返回成功")
+        }
+    }
+
+    func testIsListeningParsesProcNetTcpListenState() {
+        let ipv6Listen = "   6: 00000000000000000000000000000000:9BC5 00000000000000000000000000000000:0000 0A 00000000:00000000\n"
+        let ipv4Established = "   2: 0100007F:9BC4 0100007F:C350 01 00000000:00000000\n"
+        XCTAssertTrue(AdbProvisioner.isListening(procNetTcp: ipv6Listen, port: 39877))
+        XCTAssertFalse(AdbProvisioner.isListening(procNetTcp: ipv6Listen, port: 39876))
+        XCTAssertFalse(AdbProvisioner.isListening(procNetTcp: ipv4Established, port: 39876))
+        XCTAssertFalse(AdbProvisioner.isListening(procNetTcp: "", port: 39877))
+    }
+}

@@ -1,0 +1,118 @@
+import AppKit
+import SwiftUI
+
+/// 连接、外观启动与快捷键设置，窄窗口采用单列布局。
+struct SettingsView: View {
+    @EnvironmentObject private var state: AppState
+    @AppStorage(AppPreferenceKey.appearance) private var appearanceRaw = AppAppearance.system.rawValue
+    @AppStorage(AppPreferenceKey.windowCloseBehavior) private var closeBehaviorRaw = WindowCloseBehavior.closeWindow.rawValue
+    @State private var autostart = LoginItemService.isEnabled
+
+    var body: some View {
+        PageScrollView {
+            PageHeader(title: "设置", subtitle: "设备连接、外观偏好与键盘快捷键")
+
+            if state.shouldShowMediaKeyPermissionBanner {
+                permissionBanner
+            }
+
+            OverviewPair {
+                MonitorConnectionCard(showsDeviceInformation: true)
+            } right: {
+                VStack(spacing: AppSpacing.lg) {
+                    appearanceCard
+                    KeyboardShortcutsCard()
+                }
+            }
+        }
+    }
+
+    // MARK: - 权限引导
+
+    private var permissionBanner: some View {
+        let guide = MediaKeyPermissionGuide.current
+        return StatusBanner(
+            title: guide.title, message: guide.message, level: .warning,
+            secondaryActionTitle: "重新检测",
+            secondaryAction: { state.refreshMediaKeyPermissionStatus(userInitiated: true) },
+            actionTitle: "打开系统设置", action: { state.requestMediaKeyPermission() })
+    }
+
+    // MARK: - 外观与启动
+
+    private var appearanceCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
+                CardHeader(title: "外观与启动", systemImage: "paintbrush")
+
+                ControlPicker(
+                    title: "应用主题",
+                    systemImage: "circle.lefthalf.filled",
+                    options: Self.appearanceOptions,
+                    selection: appearanceSelectionBinding
+                )
+
+                ControlPicker(
+                    title: "关闭主窗口时",
+                    subtitle: "仅关闭窗口时应用会在菜单栏后台运行",
+                    systemImage: "xmark.square",
+                    options: Self.closeBehaviorOptions,
+                    selection: closeBehaviorSelectionBinding
+                )
+
+                CardDivider()
+
+                ControlToggle(
+                    title: "登录时自动启动",
+                    subtitle: "登录后自动启动 GPro Copilot",
+                    systemImage: "arrow.clockwise.circle",
+                    isOn: Binding(get: { autostart }, set: { value in
+                        state.setAutostart(value)
+                        autostart = LoginItemService.isEnabled
+                    })
+                )
+
+                ControlToggle(
+                    title: "连接时恢复上次亮度与音量",
+                    subtitle: "仅在显示器接入本机时生效，开启亮度跟随时背光由曲线接管",
+                    systemImage: "arrow.counterclockwise.circle",
+                    isOn: $state.restoreOnConnect
+                )
+            }
+        }
+    }
+
+    private static let appearanceOptions: [LabeledOption<Int>] =
+        AppAppearance.allCases.enumerated().map { LabeledOption(label: $1.displayName, value: $0) }
+
+    private static let closeBehaviorOptions: [LabeledOption<Int>] =
+        WindowCloseBehavior.allCases.enumerated().map { LabeledOption(label: $1.displayName, value: $0) }
+
+    private var appearanceSelectionBinding: Binding<Int> {
+        Binding(
+            get: {
+                let current = AppAppearance(rawValue: appearanceRaw) ?? .system
+                return AppAppearance.allCases.firstIndex(of: current) ?? 0
+            },
+            set: { index in
+                guard AppAppearance.allCases.indices.contains(index) else { return }
+                let value = AppAppearance.allCases[index]
+                appearanceRaw = value.rawValue
+                value.apply()
+            }
+        )
+    }
+
+    private var closeBehaviorSelectionBinding: Binding<Int> {
+        Binding(
+            get: {
+                let current = WindowCloseBehavior(rawValue: closeBehaviorRaw) ?? .closeWindow
+                return WindowCloseBehavior.allCases.firstIndex(of: current) ?? 0
+            },
+            set: { index in
+                guard WindowCloseBehavior.allCases.indices.contains(index) else { return }
+                closeBehaviorRaw = WindowCloseBehavior.allCases[index].rawValue
+            }
+        )
+    }
+}

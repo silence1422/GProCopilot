@@ -1,0 +1,1044 @@
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+
+enum ConnectionStatus: Equatable {
+    case disconnected
+    case connecting
+    case connected
+}
+
+/// 组合会话、控制管线与业务协调器，向 SwiftUI 提供状态和控制入口。
+@MainActor
+final class AppState: ObservableObject {
+    // MARK: - 核心管线与协调器
+
+    let provisioner: AdbProvisioner
+    let session: MonitorSessionProtocol
+    let pipeline: ControlPipeline
+    let connection: ConnectionCoordinator
+    let presets: ProfileCoordinator
+    let brightness: BrightnessSyncCoordinator
+    let inputRules: InputAndRulesCoordinator
+
+    // MARK: - 响应式状态
+
+    @Published private(set) var snapshot: MonitorSnapshot = .empty
+    @Published private(set) var loadingPages: Set<String> = []
+    private(set) var activeNativePage: NativePage = .overview
+    @Published var requestedNativePage: NativePage?
+    @Published var menuBarPanelVisible = false
+    @Published private(set) var isSwitchingSource = false
+    @Published private(set) var sourceSwitchError: String?
+    @Published private(set) var systemHDRState: SystemHDRState = .unsupported
+    @Published private(set) var isHDRToggling = false
+    @Published var restoreOnConnect: Bool {
+        didSet {
+            defaults.set(restoreOnConnect, forKey: AppPreferenceKey.restoreOnConnect)
+        }
+    }
+
+    let logger: AppLogger
+    private let defaults: UserDefaults
+    private let deviceStateStore: DeviceControlStateStore
+    private let hdrController: DisplayHDRController
+    private let externalDisplayIDProvider: @MainActor () -> CGDirectDisplayID?
+    private let hdrRenegotiationDelay: Duration
+    private let hdrScreenChangeSettleDelay: Duration
+    private var cancellables: Set<AnyCancellable> = []
+    private var snapshotTask: Task<Void, Never>?
+    private var eventTask: Task<Void, Never>?
+    private var hdrToggleTask: Task<Void, Never>?
+    private var persistStateTask: Task<Void, Never>?
+    private var confirmedStateTask: Task<Void, Never>?
+    private var connectionGeneration: UInt64 = 0
+    private var restoredConnectionGeneration: UInt64 = 0
+    private var isConnectionInitializing = false
+    private var lastLoadedAt: [String: Date] = [:]
+    private let now: () -> Date
+    private var refreshGeneration: UInt64 = 0
+    private var loadingGenerations: [String: UInt64] = [:]
+    private var refreshAfterFlight: Set<String> = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var activationObservers: [NSObjectProtocol] = []
+    private var hdrScreenObserver: NSObjectProtocol?
+    private let attachmentOverride: (() -> Bool)?
+    private var terminateObserver: NSObjectProtocol?
+
+    init(session: MonitorSessionProtocol? = nil,
+         provisioner: AdbProvisioner = AdbProvisioner(),
+         credentialsStore: AgentCredentialsStore = FileAgentCredentialsStore(),
+         defaults: UserDefaults = .standard,
+         isMonitorAttached: (() -> Bool)? = nil,
+         hdrController: DisplayHDRController? = nil,
+         externalDisplayIDProvider: (@MainActor () -> CGDirectDisplayID?)? = nil,
+         hdrRenegotiationDelay: Duration = .seconds(2),
+         hdrScreenChangeSettleDelay: Duration = .milliseconds(1200),
+         logger: AppLogger = .shared,
+         now: @escaping () -> Date = Date.init) {
+        self.now = now
+        self.logger = logger
+        self.defaults = defaults
+        self.deviceStateStore = DeviceControlStateStore(defaults: defaults)
+        self.restoreOnConnect = defaults.object(forKey: AppPreferenceKey.restoreOnConnect) as? Bool ?? true
+        self.provisioner = provisioner
+        self.attachmentOverride = isMonitorAttached
+        self.hdrController = hdrController ?? DisplayHDRController()
+        self.hdrRenegotiationDelay = hdrRenegotiationDelay
+        self.hdrScreenChangeSettleDelay = hdrScreenChangeSettleDelay
+        let activeSession = session ?? MonitorSession(onLog: { level, message in
+            logger.log(level, module: "Session", message)
+        })
+        self.session = activeSession
+
+        let conn = ConnectionCoordinator(
+            session: activeSession,
+            provisioner: provisioner,
+            credentialsStore: credentialsStore,
+            defaults: defaults)
+        self.connection = conn
+        self.externalDisplayIDProvider = externalDisplayIDProvider ?? {
+            DisplayHDRProbe.targetExternalDisplayID(keywords: conn.autoMatchKeywords)
+        }
+
+        let pipe = ControlPipeline(
+            session: activeSession,
+            isMonitorAttached: {
+                await MainActor.run { isMonitorAttached?() ?? conn.isMonitorAttachedToMac }
+            })
+        self.pipeline = pipe
+
+        let bright = BrightnessSyncCoordinator(
+            pipeline: pipe,
+            session: activeSession,
+            defaults: defaults)
+        self.brightness = bright
+
+        let presetCoord = ProfileCoordinator(
+            pipeline: pipe,
+            defaults: defaults,
+            identityProvider: { conn.currentMonitorIdentity },
+            excludeBacklightProvider: { bright.isActive })
+        self.presets = presetCoord
+
+        let rules = InputAndRulesCoordinator(pipeline: pipe, defaults: defaults)
+        self.inputRules = rules
+
+        wireCoordinators()
+        wireTermination()
+        wireWorkspace()
+        wireActivation()
+        wireHDRScreenObserver()
+        refreshSystemHDRState()
+        startPipelines()
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+        logger.log(.info, module: "App", "启动 App \(version) macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+    }
+
+    deinit {
+        snapshotTask?.cancel()
+        eventTask?.cancel()
+        hdrToggleTask?.cancel()
+        persistStateTask?.cancel()
+        confirmedStateTask?.cancel()
+        for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        for observer in activationObservers { NotificationCenter.default.removeObserver(observer) }
+        if let hdrScreenObserver {
+            NotificationCenter.default.removeObserver(hdrScreenObserver)
+        }
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
+        }
+    }
+
+    private func wireCoordinators() {
+        connection.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        presets.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        brightness.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        inputRules.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        connection.onLog = { [logger] level, message in logger.log(level, module: "Connection", message) }
+        connection.onConnected = { [weak self] in
+            guard let self else { return }
+            self.connectionGeneration &+= 1
+            let generation = self.connectionGeneration
+            self.beginConnectionInitialization(generation)
+            self.invalidateRefreshes()
+            self.refreshPage("overview")
+            self.refreshPage("picture")
+            self.refreshMonitorVolume()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.presets.checkScheduleRules(at: self.now())
+                await self.restoreLastConfirmedStateIfNeeded(for: generation)
+                await self.finishConnectionInitialization(generation)
+            }
+        }
+
+        connection.onAttachmentChanged = { [weak self] attached in
+            guard let self else { return }
+            self.refreshSystemHDRState()
+            guard attached else { return }
+            self.invalidateRefreshes()
+            self.refreshActivePage()
+        }
+
+        presets.onLog = { [logger] level, message in logger.log(level, module: "Presets", message) }
+
+        brightness.onLog = { [logger] level, message in logger.log(level, module: "Brightness", message) }
+        brightness.hasVisibleUI = { [weak self] in
+            self?.menuBarPanelVisible == true || (NSApp.isActive && NSApp.windows.contains { $0.isVisible && $0.canBecomeMain })
+        }
+        brightness.onEnabledChanged = { [weak self] _ in
+            self?.inputRules.applyHotkeys()
+        }
+
+        inputRules.onLog = { [logger] level, message in logger.log(level, module: "Input", message) }
+        inputRules.snapshotProvider = { [weak self] in self?.snapshot ?? .empty }
+        inputRules.canControlProvider = { [weak self] in
+            guard let self else { return false }
+            return self.isConnected && self.monitorControlAllowed
+        }
+        inputRules.isBrightnessSyncActiveProvider = { [weak self] in
+            self?.brightness.isActive ?? false
+        }
+        inputRules.memoriesSuspendedProvider = { [weak self] in
+            self?.presets.memoriesSuspendedByProfile ?? false
+        }
+        inputRules.autoMatchKeywordsProvider = { [weak self] in
+            self?.connection.autoMatchKeywords ?? [MonitorModelRegistry.edidProductName]
+        }
+        inputRules.onUserBacklightAdjusted = { [weak self] value in
+            self?.brightness.recordUserBacklight(value, source: .user)
+        }
+    }
+
+    private func wireTermination() {
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // .main 队列保证主线程；退出通知返回前必须完成日志与子进程回收。
+            MainActor.assumeIsolated {
+                self?.logger.log(.info, module: "App", "应用退出")
+                self?.provisioner.shutdown()
+            }
+        }
+    }
+
+    private func wireWorkspace() {
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.logger.log(.info, module: "App", "系统唤醒，刷新活跃页面")
+                self.connection.refreshAttachmentState()
+                self.refreshSystemHDRState()
+                self.invalidateRefreshes()
+                self.refreshActivePage()
+            }
+        })
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [logger] _ in
+            logger.log(.info, module: "App", "系统即将睡眠")
+        })
+    }
+
+    private func wireActivation() {
+        // 状态栏面板、HUD 这类辅助窗口可能让 SwiftUI scenePhase 保持 active；
+        // 以 AppKit 的真实激活事件为准。
+        for name in [NSApplication.didBecomeActiveNotification, NSWindow.didBecomeMainNotification] {
+            activationObservers.append(NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] notification in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if name == NSWindow.didBecomeMainNotification {
+                        guard let window = notification.object as? NSWindow, window.canBecomeMain else { return }
+                    }
+                    self.refreshMediaKeyPermissionStatus()
+                    self.refreshSystemHDRState()
+                    self.logger.log(.info, module: "App", "应用或主窗口激活，刷新活跃页面")
+                    self.refreshActivePage()
+                }
+            })
+        }
+    }
+
+    private func wireHDRScreenObserver() {
+        hdrScreenObserver = DisplayHDRProbe.observeScreenParameterChanges { [weak self] in
+            self?.handleScreenParametersChangedForHDR()
+        }
+    }
+
+    private func handleScreenParametersChangedForHDR() {
+        refreshSystemHDRState()
+        guard isHDRToggling else { return }
+        scheduleHDRToggleCompletion(after: hdrScreenChangeSettleDelay)
+    }
+
+    private func scheduleHDRToggleCompletion(after delay: Duration) {
+        hdrToggleTask?.cancel()
+        hdrToggleTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.finishHDRToggleTransition()
+        }
+    }
+
+    private func finishHDRToggleTransition() {
+        hdrToggleTask = nil
+        refreshSystemHDRState()
+        if isConnected {
+            invalidateRefreshes()
+            refreshPage("overview")
+            refreshPage("picture")
+        }
+        isHDRToggling = false
+    }
+
+    // MARK: - 连接时自动恢复上次已确认状态
+
+    private var currentDeviceId: String? {
+        guard let savedId = connection.savedMonitor?.deviceId, !savedId.isEmpty else {
+            return nil
+        }
+        return savedId
+    }
+
+    private func beginConnectionInitialization(_ generation: UInt64) {
+        isConnectionInitializing = true
+        persistStateTask?.cancel()
+    }
+
+    private func finishConnectionInitialization(_ generation: UInt64) async {
+        guard generation == connectionGeneration else { return }
+        isConnectionInitializing = false
+        schedulePersistConfirmedState(await pipeline.confirmedControlState)
+    }
+
+    private func schedulePersistConfirmedState(_ confirmed: SavedDeviceControlState) {
+        guard !isConnectionInitializing, isConnected, !confirmed.isEmpty,
+              let deviceId = currentDeviceId else { return }
+        let generation = connectionGeneration
+        persistStateTask?.cancel()
+        persistStateTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let self, !self.isConnectionInitializing,
+                  self.isConnected, self.connectionGeneration == generation,
+                  self.currentDeviceId == deviceId else { return }
+            self.deviceStateStore.save(confirmed, for: deviceId)
+        }
+    }
+
+    func restoreLastConfirmedStateIfNeeded(for generation: UInt64) async {
+        guard generation == connectionGeneration,
+              restoredConnectionGeneration != generation else { return }
+        restoredConnectionGeneration = generation
+
+        guard restoreOnConnect, isConnected, isMonitorAttachedToMac,
+              let deviceId = currentDeviceId,
+              let saved = deviceStateStore.load(deviceId: deviceId),
+              !saved.isEmpty else { return }
+
+        let currentDevice = try? await session.fetchState()
+        let currentState = SavedDeviceControlState(
+            backlight: currentDevice?.backlight ?? snapshot.backlight,
+            volume: currentDevice?.volume ?? snapshot.volume,
+            muted: currentDevice?.muted ?? snapshot.muted
+        )
+        let activeSchedule = ProfileScheduleWindow.activeRule(
+            in: presets.configuration.rules,
+            atMinute: ProfileScheduleWindow.minute(from: now())
+        )
+        let skipBacklightForProfile = presets.isBusy
+            || activeSchedule != nil
+            || presets.configuration.session != nil
+
+        let plan = ConnectionRestorePlan.resolve(
+            restoreOnConnect: restoreOnConnect,
+            isConnected: isConnected,
+            isMonitorAttached: isMonitorAttachedToMac,
+            saved: saved,
+            current: currentState,
+            brightnessSyncActive: brightness.isActive,
+            skipBacklightForProfile: skipBacklightForProfile,
+            volumeSetMayUnmute: true
+        )
+        guard !plan.isEmpty else { return }
+
+        if let targetBacklight = plan.targetBacklight {
+            try? await pipeline.setBacklight(
+                targetBacklight,
+                rampDurationMs: EaseOutQuadRamp.defaultDurationMs,
+                debounceMs: 0,
+                userInitiated: false
+            )
+        }
+        if let targetVolume = plan.targetVolume {
+            try? await pipeline.setVolume(targetVolume, debounceMs: 0)
+        }
+        if let targetMuted = plan.targetMuted {
+            try? await pipeline.setMuted(targetMuted)
+        }
+        logger.log(.info, module: "Connection",
+                   "连接恢复上次状态：背光=\(plan.targetBacklight.map(String.init) ?? "跳过") 音量=\(plan.targetVolume.map(String.init) ?? "跳过") 静音=\(plan.targetMuted.map(String.init) ?? "跳过")")
+    }
+
+    private func startPipelines() {
+        brightness.start(
+            displayNameProvider: { [weak self] in
+                // 亮度曲线档案按显示器 EDID 产品名归档；自动匹配名字的第一项就是它。
+                self?.connection.autoMatchKeywords.first ?? MonitorModelRegistry.edidProductName
+            },
+            canControlProvider: { [weak self] in
+                guard let self else { return false }
+                return self.isConnected && self.monitorControlAllowed
+            },
+            isPresetBusyProvider: { [weak self] in
+                guard let self else { return true }
+                return self.presets.isBusy || self.presets.configuration.applicationIncomplete
+            },
+            isHDRProvider: { [weak self] in self?.snapshot.isHDR ?? false },
+            supportsBacklightRampProvider: { [weak self] in
+                self?.connection.capabilities.backlightRamp ?? false
+            })
+
+        presets.startScheduling()
+        inputRules.applyHotkeys()
+
+        Task { [weak self] in
+            guard let self else { return }
+            await self.pipeline.start()
+            await self.connection.start()
+
+            let snapStream = await self.pipeline.subscribeSnapshots()
+            self.snapshotTask = Task { [weak self] in
+                for await snap in snapStream {
+                    guard let self else { break }
+                    self.snapshot = snap
+                    self.inputRules.observeConfirmedLightMode(await self.pipeline.confirmedLightMode)
+                }
+            }
+
+            let confirmedStream = await self.pipeline.subscribeConfirmedControlState()
+            self.confirmedStateTask = Task { [weak self] in
+                for await confirmed in confirmedStream {
+                    guard let self else { break }
+                    self.schedulePersistConfirmedState(confirmed)
+                }
+            }
+
+            let eventStream = await self.pipeline.subscribeEvents()
+            self.eventTask = Task { [weak self] in
+                for await event in eventStream {
+                    guard let self else { break }
+                    self.handlePipelineEvent(event)
+                }
+            }
+
+            if self.connection.savedMonitor != nil {
+                await self.connection.restoreSavedMonitor()
+            }
+        }
+    }
+
+    private func handlePipelineEvent(_ event: PipelineEvent) {
+        switch event {
+        case .log(let message):
+            logger.log(message.hasPrefix("刷新 ") ? .warn : .error, module: "Control", message)
+        case .deviceBacklightChanged(let value):
+            brightness.recordUserBacklight(value, source: .remote)
+        case .pictureEditedByUser:
+            presets.scheduleAutosaveActiveProfile()
+        case .hdrChanged, .pictureModeChanged:
+            inputRules.handlePipelineEvent(event, snapshot: snapshot)
+        }
+    }
+
+    // MARK: - 连接与设备身份（转发至 ConnectionCoordinator）
+
+    var isConnected: Bool { connection.isConnected }
+    var agentPort: UInt16 { UInt16(connection.savedMonitor?.port ?? connection.defaultPort) }
+    var agentCapabilities: MonitorCapabilities { connection.capabilities }
+
+    var connectionStatus: ConnectionStatus {
+        switch connection.sessionState {
+        case .connected: return .connected
+        case .connecting: return .connecting
+        case .disconnected, .failed: return .disconnected
+        }
+    }
+
+    var statusText: String {
+        switch connection.sessionState {
+        case .connected(let ep, _): return "已连接（\(ep.canonicalHost)）"
+        case .connecting: return "连接中..."
+        case .failed(let msg): return "连接失败：\(msg)"
+        case .disconnected: return connection.savedMonitor == nil ? "未配置显示器" : "未连接"
+        }
+    }
+
+    var savedMonitor: SavedMonitor? { connection.savedMonitor }
+    var monitorCandidates: [MonitorCandidate] { connection.candidates }
+    var isDiscoveringMonitor: Bool { connection.isDiscovering }
+    var isMonitorSetupInProgress: Bool { connection.isSetupInProgress }
+    var monitorSetupMessage: String? { connection.setupMessage }
+    var monitorSetupError: String? { connection.setupError }
+    var isMonitorAttachedToMac: Bool {
+        attachmentOverride?() ?? connection.isMonitorAttachedToMac
+    }
+    var monitorControlAllowed: Bool { isConnected && isMonitorAttachedToMac }
+    var activeMonitorModel: MonitorModel? {
+        connection.activeMonitorModel.isIdentified ? connection.activeMonitorModel : nil
+    }
+    var monitorEDIDIdentifier: String? { connection.monitorEDIDIdentifier }
+    var displayName: String { connection.activeMonitorModel.displayName }
+    var monitorModelSubtitle: String { connection.activeMonitorModel.subtitle ?? "Monitor" }
+
+    func discoverMonitors() {
+        Task { await connection.discoverMonitors() }
+    }
+
+    func setupMonitor(_ candidate: MonitorCandidate) {
+        Task { await connection.setupMonitor(candidate) }
+    }
+
+    func restoreSavedMonitor() {
+        Task { await connection.restoreSavedMonitor() }
+    }
+
+    func forgetSavedMonitor() {
+        Task { await connection.forgetSavedMonitor() }
+    }
+
+    // MARK: - 快照派生状态
+
+    var activeSource: String { snapshot.activeSourceName }
+    var isDesktopSource: Bool { snapshot.isDesktopSource == true }
+    var supportsSoundEffect: Bool { agentCapabilities.soundEffect }
+    var supportsUsbCControl: Bool { agentCapabilities.usbCControl }
+    var isHDRNow: Bool { snapshot.isHDR }
+    var showHdrToneMapping: Bool { snapshot.isHDR }
+    var canToggleSystemHDR: Bool { isMonitorAttachedToMac && systemHDRState.isSupported }
+
+    func refreshSystemHDRState() {
+        guard isMonitorAttachedToMac else {
+            systemHDRState = .unsupported
+            return
+        }
+        let displayID = externalDisplayIDProvider()
+        systemHDRState = hdrController.queryState(for: displayID)
+    }
+
+    func setSystemHDREnabled(_ enabled: Bool) {
+        guard canToggleSystemHDR, !isHDRToggling else { return }
+        guard let displayID = externalDisplayIDProvider() else {
+            refreshSystemHDRState()
+            return
+        }
+        let current = hdrController.queryState(for: displayID)
+        guard current.isSupported else {
+            systemHDRState = .unsupported
+            return
+        }
+        if current.isEnabled == enabled {
+            systemHDRState = current
+            return
+        }
+
+        isHDRToggling = true
+        logger.log(.info, module: "Display", "切换外接显示器系统 HDR：\(enabled ? "开启" : "关闭")（displayID=\(displayID)）")
+
+        guard hdrController.setEnabled(enabled, for: displayID) else {
+            isHDRToggling = false
+            refreshSystemHDRState()
+            logger.log(.warn, module: "Display", "系统 HDR 切换失败（displayID=\(displayID)）")
+            return
+        }
+
+        systemHDRState = SystemHDRState(isSupported: true, isEnabled: enabled)
+        scheduleHDRToggleCompletion(after: hdrRenegotiationDelay)
+    }
+    var isCustomColorTemp: Bool { snapshot.colorTemp == 3 }
+    var monitorVolume: Int? { snapshot.volume }
+    var monitorMuted: Bool? { snapshot.muted }
+    var monitorBrightnessValue: Int? {
+        MonitorBrightnessResolver.resolve(
+            sync: brightness.controller?.lastTargetBacklight,
+            current: snapshot.backlight,
+            lastKnown: snapshot.backlight,
+            syncEnabled: brightness.isActive)
+    }
+
+    var gameModeHintText: String {
+        if !snapshot.gameModeKnown { return "尚未读取当前画面模式" }
+        return snapshot.isGameMode
+            ? "当前处于游戏模式，准星与辅助功能可用"
+            : "当前非游戏模式，部分辅助功能可能不生效"
+    }
+
+    var gameModeHintIsWarning: Bool {
+        snapshot.gameModeKnown && !snapshot.isGameMode
+    }
+
+    // MARK: - 页面刷新（统一走 ControlPipeline）
+
+    func navigate(to page: NativePage) {
+        requestedNativePage = page
+    }
+
+    func onNativePageAppear(_ page: NativePage) {
+        activeNativePage = page
+        refreshActivePage()
+    }
+
+    func refreshActivePage() {
+        switch activeNativePage {
+        case .overview: refreshPage("overview")
+        case .picture: refreshPage("picture")
+        case .audio: refreshPage("audio")
+        case .game: refreshPage("game")
+        case .light: refreshPage("light")
+        case .automation, .settings: break
+        }
+    }
+
+    private func invalidateRefreshes() {
+        refreshGeneration &+= 1
+        lastLoadedAt.removeAll()
+    }
+
+    func refreshPage(_ page: String) {
+        guard isConnected, let scope = RefreshScope(rawValue: page) else { return }
+        if loadingPages.contains(page) {
+            if loadingGenerations[page] != refreshGeneration { refreshAfterFlight.insert(page) }
+            return
+        }
+        guard PageRefreshPolicy.shouldLoad(isLoaded: lastLoadedAt[page] != nil,
+                                          isLoading: false, loadedAt: lastLoadedAt[page], now: now()) else { return }
+        runRefresh(page: page, scope: scope)
+    }
+
+    func refreshMonitorVolume() { refreshPage("audio") }
+
+    private func runRefresh(page: String, scope: RefreshScope) {
+        let generation = refreshGeneration
+        loadingPages.insert(page)
+        loadingGenerations[page] = generation
+        Task { [weak self] in
+            guard let self else { return }
+            await self.pipeline.refresh(scope)
+            self.loadingPages.remove(page)
+            self.loadingGenerations.removeValue(forKey: page)
+            if self.refreshGeneration == generation, self.isConnected { self.lastLoadedAt[page] = self.now() }
+            if self.refreshAfterFlight.remove(page) != nil { self.refreshPage(page) }
+        }
+    }
+
+    // MARK: - 画面 / 音频 / 游戏 / 信号源写入（统一走 ControlPipeline）
+
+    /// 在主线程同步写入乐观快照，避免滑块松手瞬间先弹回旧值再等异步快照跳回新值。
+    /// 若底层管线拒绝或写入失败，会在异步任务 catch 时回读管线权威快照覆盖。
+    private func applyOptimisticSnapshot(_ mutate: (inout MonitorSnapshot) -> Void) {
+        guard monitorControlAllowed, !isPresetBusy else { return }
+        var next = snapshot
+        mutate(&next)
+        if next != snapshot {
+            snapshot = next
+        }
+    }
+
+    func setMonitorVolume(_ value: Int) {
+        let clamped = min(max(value, 0), 100)
+        applyOptimisticSnapshot {
+            $0.volume = clamped
+            $0.muted = false
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.setVolume(clamped, debounceMs: 40)
+            } catch {
+                self.snapshot = await self.pipeline.snapshot
+            }
+        }
+    }
+
+    func setMonitorMuted(_ muted: Bool) {
+        applyOptimisticSnapshot { $0.muted = muted }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.setMuted(muted)
+            } catch {
+                self.snapshot = await self.pipeline.snapshot
+            }
+        }
+    }
+
+    func setPictureSlider(title: String, value: Int, jniKey: String?, settingsKeys: [String],
+                          rampDurationMs: Int? = nil, debounceMs: UInt64 = 40) {
+        let kind: PictureSliderKind
+        switch settingsKeys.first {
+        case "picture_backlight", "xiaomi_picture_backlight": kind = .backlight
+        case "picture_brightness": kind = .brightness
+        case "picture_contrast": kind = .contrast
+        case "picture_saturation": kind = .saturation
+        case "picture_hue": kind = .hue
+        case "picture_sharpness": kind = .sharpness
+        default: return
+        }
+        let clamped = min(max(value, kind.range.lowerBound), kind.range.upperBound)
+        applyOptimisticSnapshot { $0[kind.field] = .int(clamped) }
+        if kind == .backlight {
+            brightness.recordUserBacklight(clamped, source: .user)
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.setSlider(kind, value: clamped,
+                                                  rampDurationMs: rampDurationMs,
+                                                  debounceMs: debounceMs)
+            } catch {
+                self.snapshot = await self.pipeline.snapshot
+            }
+        }
+    }
+
+    func setColorGain(title: String, settingsKey: String, jniKey: String, value: Int) {
+        let r = min(max(settingsKey == "picture_red_gain" ? value : (snapshot.redGain ?? 1024), 524), 1524)
+        let g = min(max(settingsKey == "picture_green_gain" ? value : (snapshot.greenGain ?? 1024), 524), 1524)
+        let b = min(max(settingsKey == "picture_blue_gain" ? value : (snapshot.blueGain ?? 1024), 524), 1524)
+        applyOptimisticSnapshot {
+            $0.colorTemp = 3
+            $0.redGain = r
+            $0.greenGain = g
+            $0.blueGain = b
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.setColorGains(red: r, green: g, blue: b, debounceMs: 80)
+            } catch {
+                self.snapshot = await self.pipeline.snapshot
+            }
+        }
+    }
+
+    func setMode(_ mode: Int) {
+        Task { try? await pipeline.setPictureMode(mode) }
+    }
+
+    func setColorTemp(_ uiValue: Int) {
+        applyOptimisticSnapshot { $0.colorTemp = uiValue }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.setColorTemp(uiValue)
+            } catch {
+                self.snapshot = await self.pipeline.snapshot
+            }
+        }
+    }
+
+    func setLocalDimming(_ value: Int) {
+        inputRules.recordLocalDimmingForCurrentHDR(value, isHDR: snapshot.isHDR)
+        Task { try? await pipeline.setLocalDimming(value) }
+    }
+
+    func setHdrToneMapping(_ uiValue: Int) {
+        Task { try? await pipeline.setHdrToneMapping(uiValue) }
+    }
+
+    func setDynamicDefinition(_ value: Int) {
+        Task { try? await pipeline.setDynamicDefinition(value) }
+    }
+
+    func setResponseTime(_ value: Int) {
+        Task { try? await pipeline.setResponseTime(value) }
+    }
+
+    func setGamut(_ value: Int) {
+        Task { try? await pipeline.setColorSpace(value) }
+    }
+
+    func setLightSensor(_ enabled: Bool) {
+        Task { try? await pipeline.setLightSensor(enabled) }
+    }
+
+    func setCrosshair(_ index: Int) {
+        Task {
+            try? await pipeline.setCrosshair(index)
+        }
+    }
+
+    func setGameFeature(_ kind: GameFeatureKind, value: Int) {
+        Task { try? await pipeline.setGameFeature(kind, value: value) }
+    }
+
+    func setMode320(_ enabled: Bool) {
+        Task { try? await pipeline.setMode320Hz(enabled) }
+    }
+
+    func setFreesync(_ enabled: Bool) {
+        inputRules.recordFreesyncForCurrentMode(enabled, pictureMode: snapshot.pictureMode)
+        Task { try? await pipeline.setFreesync(enabled) }
+    }
+
+    func setSource(_ input: Int) {
+        guard !isSwitchingSource else { return }
+        isSwitchingSource = true
+        sourceSwitchError = nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.switchSource(input)
+            } catch {
+                self.sourceSwitchError = error.localizedDescription
+            }
+            self.isSwitchingSource = false
+        }
+    }
+
+    // MARK: - 声音 / USB-C / 画质扩展
+
+    func setSoundMode(_ mode: Int) {
+        applyOptimisticSnapshot { $0.soundMode = mode }
+        Task { try? await pipeline.setSoundMode(mode) }
+    }
+
+    func setAudioOutputDevice(_ device: Int) {
+        applyOptimisticSnapshot { $0.audioOutputDevice = device }
+        Task { try? await pipeline.setAudioOutputDevice(device) }
+    }
+
+    func setDap(_ kind: SoundDapKind, value: Int) {
+        let clamped = min(max(value, 0), 10)
+        applyOptimisticSnapshot { snapshot in
+            switch kind {
+            case .surround: snapshot.dapSurround = clamped
+            case .dialogue: snapshot.dapDialogueEnhance = clamped
+            case .bass: snapshot.dapBassEnhance = clamped
+            }
+        }
+        Task { [weak self] in
+            try? await self?.pipeline.setDapParam(kind, value: clamped, debounceMs: 120)
+        }
+    }
+
+    func setEqualizerBand(index: Int, value: Int, debounceMs: UInt64 = 150) {
+        let clamped = min(max(value, -10), 10)
+        applyOptimisticSnapshot { snapshot in
+            switch index {
+            case 0: snapshot.eqBand120 = clamped
+            case 1: snapshot.eqBand500 = clamped
+            case 2: snapshot.eqBand1500 = clamped
+            case 3: snapshot.eqBand4500 = clamped
+            case 4: snapshot.eqBand10000 = clamped
+            default: break
+            }
+        }
+        Task { [weak self] in
+            try? await self?.pipeline.setEqualizerBand(
+                index: index, value: clamped, debounceMs: debounceMs)
+        }
+    }
+
+    func resetEqualizer() {
+        applyOptimisticSnapshot { snapshot in
+            snapshot.eqBand120 = 0
+            snapshot.eqBand500 = 0
+            snapshot.eqBand1500 = 0
+            snapshot.eqBand4500 = 0
+            snapshot.eqBand10000 = 0
+        }
+        Task { [weak self] in
+            try? await self?.pipeline.resetEqualizer()
+        }
+    }
+
+    func setUsbCType(_ value: Int) {
+        applyOptimisticSnapshot { $0.usbCType = value }
+        Task { try? await pipeline.setUsbCType(value) }
+    }
+
+    func setUsbPowerSupply(_ value: Int) {
+        applyOptimisticSnapshot { $0.usbPowerSupply = value }
+        Task { try? await pipeline.setUsbPowerSupply(value) }
+    }
+
+    func setLowBlueLight(_ value: Int) {
+        let clamped = min(max(value, 0), 100)
+        applyOptimisticSnapshot { $0.lowBlueLight = clamped }
+        Task { try? await pipeline.setLowBlueLight(clamped) }
+    }
+
+    func setGamma(_ value: Int) {
+        let clamped = min(max(value, 0), 1)
+        applyOptimisticSnapshot { $0.gamma = clamped }
+        Task { try? await pipeline.setGamma(clamped) }
+    }
+
+    func setGammaOffset(_ value: Int) {
+        let clamped = min(max(value, -4), 4)
+        applyOptimisticSnapshot { $0.gammaOffset = clamped }
+        Task { try? await pipeline.setGammaOffset(clamped) }
+    }
+
+    // MARK: - 氛围灯（乐观快照 + 管线权威回滚）
+
+    func setLightMode(_ value: Int) {
+        applyOptimisticSnapshot { $0.lightMode = value }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.setLightMode(value)
+                self.inputRules.observeConfirmedLightMode(await self.pipeline.confirmedLightMode)
+            } catch {
+                self.snapshot = await self.pipeline.snapshot
+            }
+        }
+    }
+
+    func setLightIllumination(_ uiValue: Int) {
+        let value = min(max(uiValue, 1), 15) - 1
+        applyOptimisticSnapshot { $0.lightIllumination = value }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.setLightIllumination(value, debounceMs: 60)
+            } catch {
+                self.snapshot = await self.pipeline.snapshot
+            }
+        }
+    }
+
+    func setLightColorTemp(_ value: Int) {
+        guard snapshot.lightMode == 0 else { return }
+        let clamped = min(max(value, 0), 2)
+        applyOptimisticSnapshot { $0.lightColorTemp = clamped }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.setLightColorTemp(clamped)
+            } catch {
+                self.snapshot = await self.pipeline.snapshot
+            }
+        }
+    }
+
+    func setLightColor(_ value: Int) {
+        guard snapshot.lightMode == 2 else { return }
+        let clamped = min(max(value, 0), 4)
+        applyOptimisticSnapshot { $0.lightColorValue = clamped }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.setLightColorValue(clamped)
+            } catch {
+                self.snapshot = await self.pipeline.snapshot
+            }
+        }
+    }
+
+    // MARK: - 预设与自动任务（转发至 ProfileCoordinator）
+
+    var presetConfiguration: DisplayProfileStoreConfig { presets.configuration }
+    var activePresetID: String? { presets.activeProfileID }
+    var activePresetName: String { presets.activeProfileName ?? "未启用" }
+    var isPresetBusy: Bool { presets.isBusy }
+    var presetOperationText: String { presets.operationText ?? "" }
+    var presetError: String? {
+        get { presets.profileError }
+        set { presets.profileError = newValue }
+    }
+    var automaticTaskStatus: String { presets.scheduleStatusText }
+    var memoriesSuspendedByPreset: Bool { presets.memoriesSuspendedByProfile }
+
+    func createPreset(name: String) { Task { await presets.createProfile(name: name) } }
+    func applyPreset(id: String, edit: Bool = false) {
+        Task {
+            if activePresetID != id || presetConfiguration.applicationIncomplete {
+                await presets.applyProfile(id: id)
+            }
+            if edit, presets.profileError == nil {
+                requestedNativePage = .picture
+            }
+        }
+    }
+    func deletePreset(id: String) { Task { await presets.deleteProfile(id: id) } }
+    func renamePreset(id: String, name: String) { presets.renameProfile(id: id, name: name) }
+    func saveAutomaticTask(_ rule: ProfileScheduleRule) { presets.saveScheduleRule(rule) }
+    func deleteAutomaticTask(id: String) { presets.deleteScheduleRule(id: id) }
+    func moveAutomaticTask(id: String, offset: Int) { presets.moveScheduleRule(id: id, offset: offset) }
+    func checkAutomaticTasks() { Task { await presets.checkScheduleRules() } }
+
+    // MARK: - 亮度跟随（转发至 BrightnessSyncCoordinator）
+
+    var brightnessSync: BrightnessSyncController? { brightness.controller }
+    var brightnessSyncEnabled: Bool {
+        get { brightness.enabled }
+        set { brightness.enabled = newValue }
+    }
+    var builtinBrightness: Double? { brightness.builtinBrightness }
+    var builtinBrightnessAvailable: Bool { brightness.isBuiltinAvailable }
+    func setBuiltinBrightness(_ value: Double, animated: Bool = false) {
+        brightness.setBuiltinBrightness(value, animated: animated)
+    }
+
+    // MARK: - 快捷键、媒体键与联动记忆（转发至 InputAndRulesCoordinator）
+
+    var mediaKeyPermissionGranted: Bool { inputRules.mediaKeyPermissionGranted }
+    var shouldShowMediaKeyPermissionBanner: Bool { inputRules.shouldShowMediaKeyPermissionBanner }
+    var customHotkeys: [ShortcutBinding] { inputRules.customHotkeys }
+    func addCustomHotkey(_ binding: ShortcutBinding = ShortcutBinding(action: .localDimmingToggle)) throws { try inputRules.addCustomHotkey(binding) }
+    func updateCustomHotkey(_ binding: ShortcutBinding) throws { try inputRules.updateCustomHotkey(binding) }
+    func recordCustomHotkey(id: UUID, modifier: String, key: String) throws { try inputRules.recordCustomHotkey(id: id, modifier: modifier, key: key) }
+    func removeCustomHotkey(id: UUID) { inputRules.removeCustomHotkey(id: id) }
+    var mediaBrightnessKeysEnabled: Bool {
+        get { inputRules.mediaBrightnessKeysEnabled }
+        set { inputRules.mediaBrightnessKeysEnabled = newValue }
+    }
+    var mediaVolumeKeysEnabled: Bool {
+        get { inputRules.mediaVolumeKeysEnabled }
+        set { inputRules.mediaVolumeKeysEnabled = newValue }
+    }
+
+    var effectiveHdrMemoryEnabled: Bool { inputRules.effectiveHdrMemoryEnabled }
+    var effectiveFreesyncMemoryEnabled: Bool { inputRules.effectiveFreesyncMemoryEnabled }
+    var crosshairGameModeOnly: Bool { inputRules.crosshairGameModeOnly }
+    var hdrMemoryStatusText: String { inputRules.hdrMemoryStatusText }
+    var freesyncMemoryStatusText: String { inputRules.freesyncMemoryStatusText }
+    var crosshairModeStatusText: String { inputRules.crosshairModeStatusText }
+
+    func refreshMediaKeyPermissionStatus(userInitiated: Bool = false) {
+        inputRules.refreshMediaKeyPermissionStatus(userInitiated: userInitiated)
+    }
+    func requestMediaKeyPermission() { inputRules.requestMediaKeyPermission() }
+    func toggleHdrMemory(_ enabled: Bool) { inputRules.toggleHdrMemory(enabled) }
+    func toggleFreesyncMemory(_ enabled: Bool) { inputRules.toggleFreesyncMemory(enabled) }
+    func toggleCrosshairGameModeOnly(_ enabled: Bool) { inputRules.toggleCrosshairGameModeOnly(enabled) }
+
+    // MARK: - 系统工具与日志
+
+    func setAutostart(_ enabled: Bool) {
+        switch LoginItemService.setEnabled(enabled) {
+        case .enabled:
+            log("登录自启已开启")
+        case .requiresApproval:
+            log("登录自启需在系统设置中批准")
+        case .disabled:
+            log("登录自启已关闭")
+        case .failed(let message):
+            logger.log(.warn, module: "App", "登录自启设置失败：\(message)")
+        }
+    }
+
+    func log(_ message: String) { logger.log(.info, module: "App", message) }
+}

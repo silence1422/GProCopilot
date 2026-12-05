@@ -1,0 +1,203 @@
+import AppKit
+import SwiftUI
+
+/// 原生状态栏图标与非激活控制面板；点击图标不激活应用或前置后台主窗口。
+@MainActor
+final class StatusBarController: NSObject {
+    static let shared = StatusBarController()
+
+    private var statusItem: NSStatusItem?
+    private var panel: StatusBarPanel?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private weak var state: AppState?
+    /// `openWindow` 只存在于场景树里，由主窗口内的桥接视图注入。
+    private var openWindow: ((String) -> Void)?
+
+    private override init() {
+        super.init()
+    }
+
+    // MARK: - 安装
+
+    func install(state: AppState) {
+        self.state = state
+        TopCapsuleHUD.shared.statusItemFrameProvider = { [weak self] screen in
+            self?.statusItemFrame(on: screen)
+        }
+        guard statusItem == nil else { return }
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.image = Self.icon()
+        item.button?.imagePosition = .imageOnly
+        item.button?.toolTip = "GPro Copilot"
+        item.button?.target = self
+        item.button?.action = #selector(togglePanel)
+        item.button?.sendAction(on: [.leftMouseDown])
+        statusItem = item
+    }
+
+    func setOpenWindowAction(_ action: @escaping (String) -> Void) {
+        openWindow = action
+    }
+
+    /// 返回本屏可见图标的屏幕坐标；多屏或隐藏菜单栏时让 HUD 回退到右上角。
+    func statusItemFrame(on targetScreen: NSScreen) -> NSRect? {
+        guard let window = statusItem?.button?.window, window.isVisible else { return nil }
+        guard let target = Self.displayNumber(of: targetScreen),
+              let current = window.screen.flatMap(Self.displayNumber(of:)),
+              target == current else { return nil }
+        let frame = window.frame
+        guard frame.width > 0, frame.height > 0,
+              targetScreen.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+        return frame
+    }
+
+    // MARK: - 面板
+
+    @objc private func togglePanel() {
+        if panel?.isVisible == true {
+            closePanel()
+        } else {
+            showPanel()
+        }
+    }
+
+    private func showPanel() {
+        guard let button = statusItem?.button, let state else { return }
+        let panel = self.panel ?? StatusBarPanel()
+        self.panel = panel
+        let root = AppMenuBarPanel { [weak self] in self?.openMainWindow() }
+            .environmentObject(state)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(AppMaterials.floating, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(AppColors.cardStroke, lineWidth: 1)
+            }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { [weak self] height in
+                self?.resizePanel(height: height)
+            }
+        let hosting = NSHostingController(rootView: root)
+        panel.contentViewController = hosting
+        let fitted = hosting.sizeThatFits(in: NSSize(width: 332, height: 2400))
+        positionPanel(size: NSSize(width: 332, height: ceil(fitted.height)))
+        state.menuBarPanelVisible = true
+        button.highlight(true)
+        panel.makeKeyAndOrderFront(nil)
+        installEventMonitors()
+    }
+
+    private func resizePanel(height: CGFloat) {
+        guard let panel, panel.isVisible, height > 0,
+              abs(panel.frame.height - ceil(height)) > 0.5 else { return }
+        positionPanel(size: NSSize(width: 332, height: ceil(height)))
+    }
+
+    private func positionPanel(size: NSSize) {
+        guard let panel, let iconWindow = statusItem?.button?.window,
+              let screen = iconWindow.screen else { return }
+        var origin = TopCapsuleHUD.Layout.origin(panelSize: size, visibleFrame: screen.visibleFrame,
+                                                 iconFrame: iconWindow.frame)
+        // 共用 HUD 的中轴与左右 12 pt 夹紧，控制面板距菜单栏更近（6 pt）。
+        origin.y = screen.visibleFrame.maxY - size.height - 6
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+    }
+
+    private func closePanel() {
+        panel?.orderOut(nil)
+        state?.menuBarPanelVisible = false
+        statusItem?.button?.highlight(false)
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        globalMonitor = nil
+        localMonitor = nil
+    }
+
+    private func isMouseInsideStatusItemButton() -> Bool {
+        guard let buttonWindow = statusItem?.button?.window else { return false }
+        return buttonWindow.frame.contains(NSEvent.mouseLocation)
+    }
+
+    private func installEventMonitors() {
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isMouseInsideStatusItemButton() else { return }
+                self.closePanel()
+            }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+            let consumed = MainActor.assumeIsolated {
+                guard let self else { return false }
+                if event.type == .keyDown {
+                    if event.keyCode == 53 {
+                        self.closePanel()
+                        return true
+                    }
+                } else if event.window !== self.panel
+                            && event.window !== self.statusItem?.button?.window
+                            && !self.isMouseInsideStatusItemButton() {
+                    // 图标自身的 mouseDown 交给 togglePanel，避免先关后开反弹。
+                    self.closePanel()
+                }
+                return false
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    // MARK: - 主窗口
+
+    /// 只有用户明确点「打开主窗口」时才激活应用、还原并前置窗口。
+    func openMainWindow() {
+        closePanel()
+        DockVisibilityCoordinator.showDockIcon()
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = Self.mainWindow() {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow?("main")
+        }
+    }
+
+    private static func mainWindow() -> NSWindow? {
+        NSApp.windows.first { $0.styleMask.contains(.titled) && !($0 is NSPanel) }
+    }
+
+    // MARK: - 图标
+
+    private static func icon() -> NSImage? {
+        guard let url = Bundle.main.url(forResource: "menu_bar", withExtension: "svg"),
+              let image = NSImage(contentsOf: url) else {
+            return NSImage(systemSymbolName: "display", accessibilityDescription: "GPro Copilot")
+        }
+        image.isTemplate = true
+        image.size = NSSize(width: 20, height: 20)
+        return image
+    }
+
+    private static func displayNumber(of screen: NSScreen) -> NSNumber? {
+        screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+    }
+}
+
+private final class StatusBarPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    init() {
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        level = .popUpMenu
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        isReleasedWhenClosed = false
+        hidesOnDeactivate = false
+        setAccessibilityLabel("GPro Copilot 控制面板")
+    }
+}

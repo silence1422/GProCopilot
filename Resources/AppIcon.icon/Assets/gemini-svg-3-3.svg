@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    
+    <!-- 显示器外框 -->
+    <rect x="152" y="202" width="720" height="470" rx="60" fill="rgba(255,255,255,0.1)" stroke="#FFFFFF" stroke-width="40" />
+    
+</svg>
