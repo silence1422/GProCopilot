@@ -1,0 +1,485 @@
+import AppKit
+import XCTest
+@testable import GProCopilot
+
+@MainActor
+private final class RefreshTestWindow: NSWindow {
+    override var canBecomeMain: Bool { true }
+}
+
+@MainActor
+final class AppStateTests: XCTestCase {
+    private func makeState(_ session: RecordingMonitorSession, now: @escaping () -> Date = Date.init) -> AppState {
+        let name = "AppStateTests.\(UUID())"
+        let d = UserDefaults(suiteName: name)!
+        addTeardownBlock { d.removePersistentDomain(forName: name) }
+        return AppState(session: session, defaults: d, isMonitorAttached: { true }, now: now)
+    }
+
+    private func eventually(_ condition: @escaping () async -> Bool,
+                            file: StaticString = #filePath,
+                            line: UInt = #line) async {
+        let deadline = Date().addingTimeInterval(2)
+        while !(await condition()), Date() < deadline { await Task.yield() }
+        let result = await condition()
+        XCTAssertTrue(result, file: file, line: line)
+    }
+
+    // MARK: - 导航与页面分区
+
+    func testSevenPagesPartitionAndDeepLinks() {
+        XCTAssertEqual(NativePage.allCases.count, 7)
+        XCTAssertEqual(NativePageSection.control.pages,
+                       [.overview, .picture, .audio, .game, .light])
+        XCTAssertEqual(NativePageSection.automation.pages, [.automation])
+        XCTAssertEqual(NativePageSection.settings.pages, [.settings])
+        XCTAssertEqual(Set(NativePage.allCases.filter(\.needsConnection)),
+                       [.picture, .audio, .game, .light])
+        XCTAssertNil(NativePage(rawValue: "sound"))
+        XCTAssertEqual(NativePage.audio.title, "声音")
+
+        let state = makeState(RecordingMonitorSession())
+        state.navigate(to: .settings)
+        XCTAssertEqual(state.requestedNativePage, .settings)
+        state.navigate(to: .automation)
+        XCTAssertEqual(state.requestedNativePage, .automation)
+        state.navigate(to: .audio)
+        XCTAssertEqual(state.requestedNativePage, .audio)
+        state.navigate(to: .light)
+        XCTAssertEqual(state.requestedNativePage, .light)
+    }
+
+    // MARK: - 刷新节流与生命周期
+
+    func testPageAndActivationRefreshShareTwoSecondThrottle() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        var now = Date()
+        let state = makeState(session, now: { now })
+        await eventually { state.isConnected }
+        state.onNativePageAppear(.light)
+        await eventually { !state.loadingPages.contains("light") }
+        var count = await session.reads.count
+        XCTAssertEqual(count, 1)
+        state.refreshActivePage()
+        state.onNativePageAppear(.light)
+        await Task.yield()
+        count = await session.reads.count
+        XCTAssertEqual(count, 1)
+        now = now.addingTimeInterval(2)
+        state.refreshActivePage()
+        await eventually { !state.loadingPages.contains("light") }
+        count = await session.reads.count
+        XCTAssertEqual(count, 2)
+    }
+
+    func testAppAndMainWindowActivationNotificationsRefreshCurrentPage() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setSettings(["picture_contrast": "50"])
+        var now = Date()
+        let state = makeState(session, now: { now })
+        await eventually { state.isConnected }
+        state.onNativePageAppear(.picture)
+        await eventually { state.snapshot.contrast == 50 && state.loadingPages.isEmpty }
+        let window = RefreshTestWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+                                       styleMask: [.titled], backing: .buffered, defer: true)
+        for (notification, object, value) in [
+            (NSApplication.didBecomeActiveNotification, NSApp as Any, 51),
+            (NSWindow.didBecomeMainNotification, window as Any, 52),
+        ] {
+            await session.setSettings(["picture_contrast": String(value)])
+            now = now.addingTimeInterval(2)
+            let before = await session.reads.count
+            NotificationCenter.default.post(name: notification, object: object)
+            NotificationCenter.default.post(name: notification, object: object)
+            await eventually { state.snapshot.contrast == value && state.loadingPages.isEmpty }
+            let after = await session.reads.count
+            XCTAssertEqual(after, before + 1)
+        }
+    }
+
+    func testConnectionReadyAndDisplayEntryPopulateUsbCBindings() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setSystemSettings(["current_usb_c_type": "3", "current_usb_power_supply": "6"])
+        var now = Date()
+        let state = makeState(session, now: { now })
+        await eventually { state.isConnected }
+        state.connection.onConnected?()
+        await eventually { state.snapshot.usbCType == 3 && state.snapshot.usbPowerSupply == 6 }
+        XCTAssertEqual(state.usbCTypeBinding.wrappedValue, 3)
+        XCTAssertEqual(state.usbPowerSupplyBinding.wrappedValue, 6)
+        await eventually { state.loadingPages.isEmpty }
+
+        await session.setSystemSettings(["current_usb_c_type": "4", "current_usb_power_supply": "7"])
+        now = now.addingTimeInterval(3)
+        state.onNativePageAppear(.picture)
+        await eventually { state.snapshot.usbCType == 4 && state.snapshot.usbPowerSupply == 7 }
+        XCTAssertEqual(state.usbCTypeBinding.wrappedValue, 4)
+        XCTAssertEqual(state.usbPowerSupplyBinding.wrappedValue, 7)
+    }
+
+    func testConnectionWakeAndAttachmentRecoveryInvalidateFreshness() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = makeState(session)
+        await eventually { state.isConnected }
+        state.connection.onConnected?()
+        await eventually { state.loadingPages.isEmpty }
+        let reads = await session.reads
+        XCTAssertTrue(reads.contains(MonitorHardwareSpec.overviewSettingsKeys))
+        XCTAssertTrue(reads.contains(MonitorHardwareSpec.pictureSettingsKeys))
+        let initialStateReads = await session.stateReads
+        XCTAssertGreaterThanOrEqual(initialStateReads, 2)
+        state.onNativePageAppear(.light)
+        await eventually { state.loadingPages.isEmpty }
+        let before = await session.reads.count
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        await eventually { await session.reads.count > before }
+        await eventually { state.loadingPages.isEmpty }
+        let afterWake = await session.reads.count
+        state.connection.onAttachmentChanged?(true)
+        await eventually { await session.reads.count > afterWake }
+    }
+
+    func testTerminationLogIsWrittenBeforeNotificationReturns() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let d = UserDefaults(suiteName: "TerminationTests.\(UUID())")!
+        let logger = AppLogger(directory: dir)
+        let state = AppState(session: RecordingMonitorSession(), defaults: d, logger: logger)
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+        let export = dir.appendingPathComponent("export.txt")
+        try state.logger.exportLog(to: export)
+        XCTAssertTrue(try String(contentsOf: export, encoding: .utf8).contains("[INFO] [App] 应用退出"))
+    }
+
+    func testFailedOptimisticLightChangesDoNotReplaceLastSuccessfulMode() async {
+        for useUI in [false, true] {
+            let session = RecordingMonitorSession()
+            await session.setConnected()
+            await session.setSettings(["atmosphere_light_switcher_pm2": "2"])
+            let state = makeState(session)
+            state.inputRules.showHUD = { _, _ in }
+            await eventually { state.isConnected }
+            state.onNativePageAppear(.light)
+            await eventually { state.snapshot.lightMode == 2 && state.loadingPages.isEmpty }
+            await state.inputRules.triggerCustomHotkey(.ambientLightToggle)
+            await eventually { state.snapshot.lightMode == 4 }
+            await session.holdLightWrites()
+            await session.setFailWrites(true)
+            let attempt = Task {
+                if useUI { state.setLightMode(0) }
+                else { await state.inputRules.triggerCustomHotkey(.ambientLightCycle) }
+            }
+            await eventually { state.snapshot.lightMode == 0 }
+            await session.releaseLightWrites()
+            await attempt.value
+            await eventually { state.snapshot.lightMode == 4 }
+            await session.setFailWrites(false)
+            await state.inputRules.triggerCustomHotkey(.ambientLightToggle)
+            await eventually { state.snapshot.lightMode != 4 }
+            let modes = await session.writes.filter { $0.hasPrefix("light=") }
+            XCTAssertEqual(modes, ["light=off", "light=solid"],
+                           "failed \(useUI ? "UI" : "shortcut") write must not replace remembered mode")
+        }
+    }
+
+    func testInvalidationDuringRefreshQueuesOneFreshRead() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setSettings(["atmosphere_light_switcher_pm2": "2"])
+        await session.holdSettingsReads()
+        let state = makeState(session)
+        await eventually { state.isConnected }
+        state.onNativePageAppear(.light)
+        await eventually { await session.reads.count == 1 }
+        await session.setSettings(["atmosphere_light_switcher_pm2": "3"])
+        state.connection.onAttachmentChanged?(true)
+        state.connection.onAttachmentChanged?(true)
+        await session.releaseSettingsReads()
+        await eventually { state.snapshot.lightMode == 3 && state.loadingPages.isEmpty }
+        let reads = await session.reads.count
+        XCTAssertEqual(reads, 2)
+        state.refreshActivePage()
+        await Task.yield()
+        let after = await session.reads.count
+        XCTAssertEqual(after, 2)
+    }
+
+    // MARK: - 视图桥接策略与常量
+
+    func testUIBridgePoliciesAndMappings() {
+        // settings 与 JNI 同域（MTK）：2 = 标准，3 = 暖色，0 = 自定义。
+        XCTAssertEqual(MonitorHardwareSpec.uiColorTemp(fromSettingsValue: "2"), "1")
+        XCTAssertEqual(MonitorHardwareSpec.uiColorTemp(fromSettingsValue: "3"), "2")
+        XCTAssertEqual(MonitorHardwareSpec.uiColorTemp(fromSettingsValue: "0"), "3")
+        XCTAssertEqual(MonitorHardwareSpec.uiColorTemp(fromSettingsValue: "8"), "8")
+        XCTAssertEqual(MonitorHardwareSpec.settingsColorTempValue(fromUI: 1), "2")
+        XCTAssertEqual(MonitorHardwareSpec.settingsColorTempValue(fromUI: 3), "0")
+        XCTAssertEqual(MonitorHardwareSpec.settingsColorTempValue(fromUI: 8), "6")
+
+        XCTAssertEqual(MonitorBrightnessResolver.resolve(sync: 42, current: 50, lastKnown: 30, syncEnabled: true), 42)
+        XCTAssertEqual(MonitorBrightnessResolver.resolve(sync: 42, current: 50, lastKnown: 30, syncEnabled: false), 50)
+        XCTAssertEqual(MonitorBrightnessResolver.resolve(sync: nil, current: 50, lastKnown: 30, syncEnabled: true), 50)
+        XCTAssertEqual(MonitorBrightnessResolver.resolve(sync: nil, current: nil, lastKnown: 30, syncEnabled: false), 30)
+        XCTAssertEqual(MonitorBrightnessResolver.resolve(sync: nil, current: 0, lastKnown: 30, syncEnabled: false), 30)
+        XCTAssertNil(MonitorBrightnessResolver.resolve(sync: nil, current: nil, lastKnown: nil, syncEnabled: false))
+        XCTAssertNil(MonitorBrightnessResolver.resolve(sync: nil, current: nil, lastKnown: 120, syncEnabled: false))
+        XCTAssertNil(MonitorBrightnessResolver.resolve(sync: nil, current: 0, lastKnown: nil, syncEnabled: false))
+
+        XCTAssertEqual(NativeUIPreferences.defaultDisplayName, MonitorModelRegistry.unknownDisplayName)
+        XCTAssertTrue(BuiltinBrightnessPolling.shouldPoll(isActive: true, hasVisibleWindow: false))
+        XCTAssertTrue(BuiltinBrightnessPolling.shouldPoll(isActive: false, hasVisibleWindow: true))
+        XCTAssertFalse(BuiltinBrightnessPolling.shouldPoll(isActive: false, hasVisibleWindow: false))
+
+        XCTAssertTrue(BrightnessPublish.changed(old: nil, new: 0.5))
+        XCTAssertFalse(BrightnessPublish.changed(old: 0.5, new: 0.5001, epsilon: 0.001))
+        XCTAssertTrue(BrightnessPublish.changed(old: 0.5, new: 0.6))
+
+        XCTAssertTrue(MonitorHardwareSpec.overviewSettingsKeys.contains("picture_mode"))
+        XCTAssertTrue(MonitorHardwareSpec.overviewSettingsKeys.contains("mitv.tvplayer.hdmi.last.source"))
+    }
+
+    func testSystemHDRToggleDebounceFailureAndDelayedRefresh() async throws {
+        final class FakeHDRBackend: SystemHDRBackend, @unchecked Sendable {
+            var state = SystemHDRState(isSupported: true, isEnabled: false)
+            var nextSetResult = true
+            var setCalls: [Bool] = []
+
+            @MainActor func queryState(for displayID: CGDirectDisplayID) -> SystemHDRState { state }
+            @MainActor func setEnabled(_ enabled: Bool, for displayID: CGDirectDisplayID) -> Bool {
+                setCalls.append(enabled)
+                if nextSetResult {
+                    state = SystemHDRState(isSupported: true, isEnabled: enabled)
+                }
+                return nextSetResult
+            }
+        }
+
+        let suite = "AppStateTests.HDR.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let backend = FakeHDRBackend()
+        let controller = DisplayHDRController(backend: backend, isBuiltinDisplay: { $0 == 1 })
+        let state = AppState(
+            session: session,
+            defaults: defaults,
+            isMonitorAttached: { true },
+            hdrController: controller,
+            externalDisplayIDProvider: { 2 },
+            hdrRenegotiationDelay: .milliseconds(60),
+            hdrScreenChangeSettleDelay: .milliseconds(40)
+        )
+        await eventually { state.isConnected }
+        let readsBefore = await session.reads.count
+
+        XCTAssertTrue(state.canToggleSystemHDR)
+        XCTAssertFalse(state.isHDRToggling)
+
+        // 1. 切换失败：立即解锁，不触发无效刷新
+        backend.nextSetResult = false
+        state.setSystemHDREnabled(true)
+        XCTAssertFalse(state.isHDRToggling)
+        XCTAssertFalse(state.systemHDRState.isEnabled)
+        XCTAssertEqual(backend.setCalls, [true])
+        try await Task.sleep(for: .milliseconds(80))
+        let readsAfterFail = await session.reads.count
+        XCTAssertEqual(readsAfterFail, readsBefore)
+
+        // 2. 切换成功：锁定期间忽略重入，延迟后自动刷新并解除锁定
+        backend.nextSetResult = true
+        state.setSystemHDREnabled(true)
+        XCTAssertTrue(state.isHDRToggling)
+        XCTAssertTrue(state.systemHDRState.isEnabled)
+
+        // 重入调用必须被忽略
+        state.setSystemHDREnabled(false)
+        XCTAssertEqual(backend.setCalls, [true, true])
+
+        await eventually { !state.isHDRToggling && state.loadingPages.isEmpty }
+        let readsAfterSuccess = await session.reads.count
+        XCTAssertGreaterThan(readsAfterSuccess, readsAfterFail)
+    }
+
+    func testConnectionRestorePlanCoversAllFourConflictGuards() {
+        let saved = SavedDeviceControlState(backlight: 65, volume: 40, muted: false)
+        let current = SavedDeviceControlState(backlight: 30, volume: 20, muted: true)
+
+        // 1. 正常恢复全部差异字段
+        let full = ConnectionRestorePlan.resolve(
+            restoreOnConnect: true, isConnected: true, isMonitorAttached: true,
+            saved: saved, current: current,
+            brightnessSyncActive: false, skipBacklightForProfile: false
+        )
+        XCTAssertEqual(full, ConnectionRestorePlan(targetBacklight: 65, targetVolume: 40, targetMuted: false))
+
+        // 2. 开启亮度跟随 -> 跳过背光，仅恢复音量与静音
+        let syncOn = ConnectionRestorePlan.resolve(
+            restoreOnConnect: true, isConnected: true, isMonitorAttached: true,
+            saved: saved, current: current,
+            brightnessSyncActive: true, skipBacklightForProfile: false
+        )
+        XCTAssertNil(syncOn.targetBacklight)
+        XCTAssertEqual(syncOn.targetVolume, 40)
+        XCTAssertEqual(syncOn.targetMuted, false)
+
+        // 3. 定时预设激活 -> 跳过背光
+        let profileActive = ConnectionRestorePlan.resolve(
+            restoreOnConnect: true, isConnected: true, isMonitorAttached: true,
+            saved: saved, current: current,
+            brightnessSyncActive: false, skipBacklightForProfile: true
+        )
+        XCTAssertNil(profileActive.targetBacklight)
+        XCTAssertEqual(profileActive.targetVolume, 40)
+
+        // 4. 未挂载到本机或关闭总开关 -> 跳过全部
+        XCTAssertTrue(ConnectionRestorePlan.resolve(
+            restoreOnConnect: true, isConnected: true, isMonitorAttached: false,
+            saved: saved, current: current,
+            brightnessSyncActive: false, skipBacklightForProfile: false
+        ).isEmpty)
+        XCTAssertTrue(ConnectionRestorePlan.resolve(
+            restoreOnConnect: false, isConnected: true, isMonitorAttached: true,
+            saved: saved, current: current,
+            brightnessSyncActive: false, skipBacklightForProfile: false
+        ).isEmpty)
+
+        // 已静音时跳过可能解静音的音量写入。
+        let mutedSaved = SavedDeviceControlState(backlight: 65, volume: 40, muted: true)
+        let unmutedCurrent = SavedDeviceControlState(backlight: 65, volume: 20, muted: false)
+        let mutedPlan = ConnectionRestorePlan.resolve(
+            restoreOnConnect: true, isConnected: true, isMonitorAttached: true,
+            saved: mutedSaved, current: unmutedCurrent,
+            brightnessSyncActive: false, skipBacklightForProfile: false,
+            volumeSetMayUnmute: true
+        )
+        XCTAssertNil(mutedPlan.targetBacklight) // 与当前一致，幂等跳过
+        XCTAssertNil(mutedPlan.targetVolume)    // 防爆音跳过
+        XCTAssertEqual(mutedPlan.targetMuted, true)
+    }
+
+    func testConnectionAutoRestoreRunsOncePerConnectionAndRespectsMuteSafety() async {
+        let suite = "AppStateTests.Restore.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let savedMonitor = SavedMonitor(
+            host: "127.0.0.1",
+            port: 39877,
+            deviceId: "dev-1",
+            model: "G Pro 27U 2026",
+            adbSerial: nil,
+            packageName: "com.silencelee.agent.debug"
+        )
+        MonitorConnectionPreferences.save(savedMonitor, to: defaults)
+
+        let store = DeviceControlStateStore(defaults: defaults)
+        store.save(SavedDeviceControlState(backlight: 72, volume: 35, muted: true), for: "dev-1")
+
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        await eventually { state.isConnected }
+        XCTAssertTrue(state.restoreOnConnect)
+
+        // 触发一次连接恢复：应只恢复背光与静音（不发 volume=35 防爆音）
+        state.connection.onConnected?()
+        await eventually {
+            let writes = await session.writes
+            return writes.contains("mute=true") && writes.contains(where: { $0.hasPrefix("backlight=72") || $0.hasPrefix("ramp=72") })
+        }
+        let writesAfterConnect = await session.writes
+        XCTAssertFalse(writesAfterConnect.contains(where: { $0.hasPrefix("volume=") }))
+
+        // 切页与刷新不触发重复恢复。
+        let countBeforeSwitch = writesAfterConnect.count
+        state.onNativePageAppear(.picture)
+        await eventually { state.loadingPages.isEmpty }
+        let countAfterSwitch = await session.writes.count
+        XCTAssertEqual(countAfterSwitch, countBeforeSwitch)
+    }
+
+    func testConfirmedVolumePersistsWithoutSnapshotChange() async throws {
+        let suite = "AppStateTests.Persist.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MonitorConnectionPreferences.save(SavedMonitor(
+            host: "127.0.0.1", port: 39877, deviceId: "dev-1",
+            model: "G Pro 27U 2026", adbSerial: nil,
+            packageName: "com.silencelee.agent.debug"
+        ), to: defaults)
+        let store = DeviceControlStateStore(defaults: defaults)
+        store.save(SavedDeviceControlState(backlight: 60, volume: 40, muted: false), for: "dev-1")
+
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        await eventually { state.isConnected }
+        state.connection.onConnected?()
+        await eventually { state.snapshot.volume == 40 }
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertEqual(store.load(deviceId: "dev-1")?.volume, 40)
+
+        await session.holdVolumeWrites()
+        let write = Task { try await state.pipeline.setVolume(77, debounceMs: 0) }
+        await session.waitForVolumeWrite()
+        await eventually { state.snapshot.volume == 77 }
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertEqual(store.load(deviceId: "dev-1")?.volume, 40,
+                       "尚未确认的乐观音量不应覆盖已确认状态")
+
+        await session.completeVolumeWrite()
+        try? await write.value
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertEqual(store.load(deviceId: "dev-1")?.volume, 77,
+                       "写入确认后应持久化最新音量")
+    }
+
+    func testConnectionInitializationPreservesSavedRestoreTarget() async throws {
+        let suite = "AppStateTests.InitRestore.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MonitorConnectionPreferences.save(SavedMonitor(
+            host: "127.0.0.1", port: 39877, deviceId: "dev-1",
+            model: "G Pro 27U 2026", adbSerial: nil,
+            packageName: "com.silencelee.agent.debug"
+        ), to: defaults)
+        let store = DeviceControlStateStore(defaults: defaults)
+        store.save(SavedDeviceControlState(backlight: nil, volume: 35, muted: false), for: "dev-1")
+
+        let profile = DisplayProfile(id: "p1", name: "定时", settings: DisplayProfileSettings(
+            pictureMode: 14, lightSensor: false, backlight: nil,
+            brightness: 50, contrast: 60, saturation: 50, hue: 50, sharpness: 20,
+            colorTemp: 1, rgbGains: nil, localDimming: 2,
+            dynamicDefinition: 1, responseTime: 2, colorSpace: 6,
+            hdrToneMapping: nil, freesync: nil
+        ))
+        var config = DisplayProfileStoreConfig()
+        config.profiles = [profile]
+        config.rules = [ProfileScheduleRule(
+            id: "r1", profileID: "p1",
+            window: ProfileScheduleWindow(startMinute: 0, endMinute: 1439)
+        )]
+        try DisplayProfileStore(defaults: defaults).save(config)
+
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setDeviceState(MonitorDeviceState(volume: 80, muted: false, backlight: 60))
+        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        await eventually { state.isConnected }
+        state.connection.onConnected?()
+        await eventually { state.presets.isBusy }
+
+        try await Task.sleep(for: .seconds(2.6))
+        let writes = await session.writes
+        XCTAssertTrue(writes.contains("volume=35"),
+                      "初始化期间的刷新不能覆盖保存的目标音量：\(writes)")
+        XCTAssertEqual(store.load(deviceId: "dev-1")?.volume, 35,
+                       "初始化完成前刷新读到的 80 不应持久化")
+    }
+}

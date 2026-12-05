@@ -1,0 +1,36 @@
+import Foundation
+
+/// 媒体键步长：对齐 macOS 原生 16 档刻度。
+///
+/// 系统音量条就是 16 格，每按一次走一格。直接用固定百分比步长会走不完
+/// 或卡在边界，所以先把当前值映射到最近档位，移动一格后再换算回百分比。
+enum MediaKeyLevels {
+    static let notchCount = 16
+
+    /// 按一格后应写入的目标值。
+    ///
+    /// - Parameters:
+    ///   - current: 设备当前值（可能来自预设或滑块，不一定是档位值）。
+    ///   - direction: 正数调高、负数调低。
+    ///   - range: 音量 `0...100`、背光 `1...100`。
+    static func target(current: Int, direction: Int, range: ClosedRange<Int>) -> Int {
+        let clamped = min(max(current, range.lowerBound), range.upperBound)
+        let notch = Int((Double(clamped) / 100.0 * Double(notchCount)).rounded())
+        let next = min(max(notch + (direction >= 0 ? 1 : -1), 0), notchCount)
+        let value = Int((Double(next) / Double(notchCount) * 100.0).rounded())
+        return min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    /// 音量 HUD 与静音切换共用四级符号。
+    static func volumeSymbol(value: Int, muted: Bool) -> String {
+        if muted || value <= 0 { return "speaker.slash.fill" }
+        if value <= 33 { return "speaker.wave.1.fill" }
+        if value <= 66 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+
+    /// 进度条比例（0...1）。静音时由调用方直接传 0。
+    static func fraction(_ value: Int) -> Double {
+        min(max(Double(value) / 100.0, 0), 1)
+    }
+}

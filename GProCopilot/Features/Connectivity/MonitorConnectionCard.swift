@@ -1,0 +1,187 @@
+import SwiftUI
+
+/// 显示器发现、配对与连接恢复入口。
+struct MonitorConnectionCard: View {
+    @EnvironmentObject private var state: AppState
+    @State private var confirmForget = false
+    var showsDeviceInformation: Bool = false
+
+    var body: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
+                CardHeader(title: showsDeviceInformation ? "显示器与连接" : "显示器连接", systemImage: "display") {
+                    StatusPill(text: statusText, level: statusLevel)
+                }
+
+                if let error = state.monitorSetupError {
+                    StatusBanner(title: "连接提示", message: error, level: .warning)
+                }
+
+                content
+
+                if showsDeviceInformation {
+                    CardDivider()
+                    deviceInformation
+                }
+            }
+        }
+        .confirmationDialog("忘记已保存的显示器？", isPresented: $confirmForget,
+                            titleVisibility: .visible) {
+            Button("忘记并允许配置其他显示器", role: .destructive) {
+                state.forgetSavedMonitor()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这会删除本机保存的连接记录与配对凭据，之后可重新配置或切换其他显示器")
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if state.isMonitorSetupInProgress {
+            HStack(spacing: AppSpacing.sm) {
+                ProgressView().controlSize(.small)
+                Text(state.monitorSetupMessage ?? "正在配置显示器…")
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.secondaryText)
+            }
+        } else if state.isDiscoveringMonitor {
+            HStack(spacing: AppSpacing.sm) {
+                ProgressView().controlSize(.small)
+                Text("正在搜索局域网中的显示器…")
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.secondaryText)
+            }
+        } else if !state.monitorCandidates.isEmpty {
+            candidateList
+        } else if state.isConnected {
+            connectedState
+        } else {
+            idleState
+        }
+    }
+
+    private var candidateList: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            Text("发现以下显示器，请选择要配置的设备：")
+                .font(AppTypography.helper)
+                .foregroundStyle(AppColors.secondaryText)
+
+            ForEach(state.monitorCandidates) { candidate in
+                SettingsRow(title: candidate.displayName,
+                            subtitle: candidate.serial.flatMap { $0.isEmpty ? nil : "序列号 \($0)" },
+                            systemImage: "display") {
+                    Button("使用此显示器") {
+                        state.setupMonitor(candidate)
+                    }
+                    .appButton(prominent: true)
+                    .fixedSize()
+                }
+            }
+
+            HStack(spacing: AppSpacing.xs) {
+                if showsDeviceInformation, state.savedMonitor != nil {
+                    Button("重新连接") { state.restoreSavedMonitor() }
+                        .appButton()
+                }
+                Button("重新搜索") { state.discoverMonitors() }
+                    .appButton()
+                if state.savedMonitor != nil {
+                    Button("忘记已保存的显示器") { confirmForget = true }
+                        .appButton()
+                }
+            }
+        }
+    }
+
+    private var connectedState: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            if let saved = state.savedMonitor {
+                Text("已连接：\(state.displayName) · \(saved.host)")
+                    .font(AppTypography.controlValue)
+                    .foregroundStyle(AppColors.secondaryText)
+                HStack(spacing: AppSpacing.xs) {
+                    if showsDeviceInformation {
+                        Button("重新连接") { state.restoreSavedMonitor() }
+                            .appButton()
+                        Button("重新搜索") { state.discoverMonitors() }
+                            .appButton()
+                    }
+                    Button("忘记此显示器") { confirmForget = true }
+                        .appButton()
+                }
+            } else {
+                Text("已连接（当前连接未保存为默认显示器）")
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.secondaryText)
+            }
+        }
+    }
+
+    private var idleState: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            if let saved = state.savedMonitor {
+                Text("上次的显示器：\(saved.host)")
+                    .font(AppTypography.controlValue)
+                    .foregroundStyle(AppColors.secondaryText)
+                HStack(spacing: AppSpacing.xs) {
+                    Button("重新连接") { state.restoreSavedMonitor() }
+                        .appButton(prominent: true)
+                    Button("重新搜索") { state.discoverMonitors() }
+                        .appButton()
+                    Button("忘记此显示器") { confirmForget = true }
+                        .appButton()
+                }
+            } else {
+                Text("尚未配置显示器。GPro Copilot 会在局域网中搜索兼容的显示器。")
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.secondaryText)
+                Button("搜索显示器") { state.discoverMonitors() }
+                    .appButton(prominent: true)
+            }
+        }
+    }
+
+    // MARK: - 设置页设备信息
+
+    private var deviceInformation: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            Text("设备信息")
+                .font(AppTypography.sectionLabel)
+                .foregroundStyle(AppColors.secondaryText)
+            SettingsRow(title: "设备型号", systemImage: "display") { value(state.displayName) }
+            SettingsRow(title: "EDID 标识", systemImage: "checkmark.seal") {
+                value(state.monitorEDIDIdentifier ?? "—")
+            }
+            SettingsRow(title: "本机挂载", systemImage: "cable.connector") {
+                StatusPill(text: state.isMonitorAttachedToMac ? "已挂载" : "未挂载",
+                           level: state.isMonitorAttachedToMac ? .success : .neutral)
+            }
+            SettingsRow(title: "Agent TCP 端口", systemImage: "network") {
+                DeviceStatusIndicator(level: state.isConnected ? .success : .neutral,
+                                      text: "\(state.agentPort)")
+            }
+        }
+    }
+
+    private func value(_ text: String) -> some View {
+        Text(text)
+            .font(AppTypography.controlValue)
+            .foregroundStyle(AppColors.secondaryText)
+            .textSelection(.enabled)
+            .multilineTextAlignment(.trailing)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var statusText: String {
+        if state.isMonitorSetupInProgress { return "配置中" }
+        if state.isDiscoveringMonitor { return "搜索中" }
+        if state.isConnected { return "已连接" }
+        return "未连接"
+    }
+
+    private var statusLevel: AppStatusLevel {
+        if state.isMonitorSetupInProgress || state.isDiscoveringMonitor { return .warning }
+        return state.isConnected ? .success : .neutral
+    }
+}

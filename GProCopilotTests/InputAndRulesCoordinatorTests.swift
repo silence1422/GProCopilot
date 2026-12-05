@@ -1,0 +1,199 @@
+import XCTest
+import Carbon.HIToolbox
+@testable import GProCopilot
+
+@MainActor
+final class InputAndRulesCoordinatorTests: XCTestCase {
+    private func defaults() -> UserDefaults {
+        let name = "InputTests.\(UUID())"
+        let value = UserDefaults(suiteName: name)!
+        addTeardownBlock { value.removePersistentDomain(forName: name) }
+        return value
+    }
+
+    func testManualPermissionRefreshAlwaysLogsDiagnosticEvenWithoutStateChange() {
+        let pipeline = ControlPipeline(session: RecordingMonitorSession(), isMonitorAttached: { true })
+        let status = MediaKeyPermissionStatus(axTrusted: true, listenEventAccess: true,
+                                              postEventAccess: false, canCreateEventTap: true)
+        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: defaults(),
+                                             permissionStatusProvider: { status })
+        var messages: [String] = []
+        coord.onLog = { _, message in messages.append(message) }
+        coord.refreshMediaKeyPermissionStatus(userInitiated: true)
+        coord.refreshMediaKeyPermissionStatus(userInitiated: true)
+        XCTAssertTrue(coord.mediaKeyPermissionGranted)
+        let diagnostics = messages.filter { $0.contains("tapCreate=") }
+        XCTAssertEqual(diagnostics.count, 2)
+        for message in diagnostics {
+            for field in ["ax=true", "listen=true", "post=false", "tapCreate=true",
+                          "bundlePath=\(Bundle.main.bundlePath)"] {
+                XCTAssertTrue(message.contains(field), message)
+            }
+        }
+    }
+
+    func testAutomaticPermissionRefreshIsQuietWhenUnchangedAndTracksRevocation() {
+        let pipeline = ControlPipeline(session: RecordingMonitorSession(), isMonitorAttached: { true })
+        var status = MediaKeyPermissionStatus(axTrusted: true, listenEventAccess: true,
+                                              postEventAccess: false, canCreateEventTap: true)
+        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: defaults(),
+                                             permissionStatusProvider: { status })
+        var messages: [String] = []
+        coord.onLog = { _, message in messages.append(message) }
+        coord.refreshMediaKeyPermissionStatus()
+        XCTAssertTrue(messages.isEmpty)
+        status = MediaKeyPermissionStatus(axTrusted: true, listenEventAccess: true,
+                                          postEventAccess: true, canCreateEventTap: false)
+        coord.refreshMediaKeyPermissionStatus()
+        XCTAssertFalse(coord.mediaKeyPermissionGranted)
+        XCTAssertEqual(messages.count, 1)
+        XCTAssertTrue(messages[0].contains("撤销"))
+        // 未开启任何媒体键开关时不展示权限横幅
+        XCTAssertFalse(coord.shouldShowMediaKeyPermissionBanner)
+        coord.mediaVolumeKeysEnabled = true
+        coord.refreshMediaKeyPermissionStatus()
+        XCTAssertTrue(coord.shouldShowMediaKeyPermissionBanner)
+    }
+
+    func testSingleFunctionKeysMapToActualVirtualCodesAndValidate() {
+        let codes = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12]
+        for (i, code) in codes.enumerated() {
+            let key = "F\(i + 1)"
+            XCTAssertEqual(KeyCodeCatalog.keyCode(for: key), UInt32(code))
+            XCTAssertEqual(KeyCodeCatalog.keyName(for: UInt16(code)), key)
+            XCTAssertTrue(ShortcutBinding(action: .ambientLightToggle, key: key).isEnabled)
+        }
+        XCTAssertFalse(ShortcutBinding(action: .ambientLightToggle, key: "A").isEnabled)
+        XCTAssertFalse(ShortcutBinding(action: .ambientLightToggle, key: "F13").isEnabled)
+        XCTAssertTrue(ShortcutBinding(action: .ambientLightToggle, modifier: "Cmd", key: "A").isEnabled)
+    }
+
+    func testBindingsPersistImmediatelyAndConflictsAreRejected() throws {
+        let d = defaults()
+        let session = RecordingMonitorSession()
+        let pipeline = ControlPipeline(session: session, isMonitorAttached: { true })
+        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: d)
+        XCTAssertTrue(coord.customHotkeys.isEmpty)
+        let a = ShortcutBinding(action: .localDimmingToggle, key: "F1")
+        try coord.addCustomHotkey(a)
+        let b = ShortcutBinding(action: .ambientLightToggle, modifier: "Cmd", key: "A")
+        try coord.addCustomHotkey(b)
+        var conflict = b
+        conflict.modifier = "无"; conflict.key = "F1"
+        XCTAssertThrowsError(try coord.updateCustomHotkey(conflict))
+        var alias = b
+        alias.id = UUID()
+        alias.modifier = "Win"; alias.key = "a"
+        XCTAssertThrowsError(try coord.addCustomHotkey(alias))
+        var edited = a
+        edited.action = .localDimmingCycle
+        try coord.updateCustomHotkey(edited)
+        var restored = InputAndRulesCoordinator(pipeline: pipeline, defaults: d).customHotkeys
+        XCTAssertEqual(restored, [edited, b])
+        coord.removeCustomHotkey(id: a.id)
+        restored = InputAndRulesCoordinator(pipeline: pipeline, defaults: d).customHotkeys
+        XCTAssertEqual(restored, [b])
+        XCTAssertNotNil(d.data(forKey: AppPreferenceKey.shortcuts))
+    }
+
+    func testRecordedKeyMergesIntoLatestActionAndPersists() throws {
+        let d = defaults()
+        let pipeline = ControlPipeline(session: RecordingMonitorSession(), isMonitorAttached: { true })
+        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: d)
+        let original = ShortcutBinding(action: .localDimmingToggle)
+        try coord.addCustomHotkey(original)
+        var edited = original
+        edited.action = .ambientLightToggle
+        try coord.updateCustomHotkey(edited)
+        // 录制闭包只保留 UUID；期间通过鼠标修改的动作不能被旧 struct 覆盖。
+        try coord.recordCustomHotkey(id: original.id, modifier: "无", key: "F3")
+        edited.key = "F3"
+        XCTAssertEqual(coord.customHotkeys, [edited])
+        XCTAssertEqual(InputAndRulesCoordinator(pipeline: pipeline, defaults: d).customHotkeys, [edited])
+    }
+
+    func testMediaKeySwitchesPersistIndependentlyAndDropLegacySettings() {
+        let d = defaults()
+        let pipeline = ControlPipeline(session: RecordingMonitorSession(), isMonitorAttached: { true })
+        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: d)
+        XCTAssertFalse(coord.mediaBrightnessKeysEnabled)
+        XCTAssertFalse(coord.mediaVolumeKeysEnabled)
+
+        coord.mediaBrightnessKeysEnabled = true
+        var restored = InputAndRulesCoordinator(pipeline: pipeline, defaults: d)
+        XCTAssertTrue(restored.mediaBrightnessKeysEnabled)
+        XCTAssertFalse(restored.mediaVolumeKeysEnabled)
+
+        restored.mediaVolumeKeysEnabled = true
+        restored = InputAndRulesCoordinator(pipeline: pipeline, defaults: d)
+        XCTAssertTrue(restored.mediaVolumeKeysEnabled)
+
+        for legacy in ["media_brightness_step", "media_brightness_focus_only",
+                       "media_brightness_display_name", "media_brightness_native_osd",
+                       "media_volume_step", "media_volume_native_osd",
+                       "media_volume_output_gate_enabled", "media_volume_output_name"] {
+            XCTAssertNil(d.object(forKey: legacy), "\(legacy) 不应再被写入")
+        }
+    }
+
+    func testLightCycleIncludesEveryModeAndDefaultToggleUsesLighting() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, isMonitorAttached: { true })
+        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.canControlProvider = { true }
+        coord.showHUD = { _, _ in }
+        var snapshot = MonitorSnapshot.empty
+        snapshot.lightMode = 4
+        coord.snapshotProvider = { snapshot }
+        await coord.triggerCustomHotkey(.ambientLightToggle)
+        for mode in 0...4 {
+            snapshot.lightMode = mode
+            await coord.triggerCustomHotkey(.ambientLightCycle)
+        }
+        let modes = await session.writes.filter { $0.hasPrefix("light=") }
+        XCTAssertEqual(modes, ["light=lighting", "light=ambient", "light=solid", "light=cycle", "light=off", "light=lighting"])
+    }
+
+    func testFourActionsRouteThroughPipelineAndRestoreLastLightMode() async throws {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setSettings(["atmosphere_light_switcher_pm2": "2", "picture_local_dimming": "1"])
+        let pipeline = ControlPipeline(session: session, isMonitorAttached: { true })
+        await pipeline.refresh(.light)
+        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.canControlProvider = { true }
+        var snapshot = MonitorSnapshot.empty
+        snapshot.localDimming = 1; snapshot.lightMode = 2
+        coord.snapshotProvider = { snapshot }
+        coord.showHUD = { _, _ in }
+        await coord.triggerCustomHotkey(.localDimmingToggle)
+        await coord.triggerCustomHotkey(.localDimmingCycle)
+        await coord.triggerCustomHotkey(.ambientLightToggle)
+        snapshot.lightMode = 4
+        await coord.triggerCustomHotkey(.ambientLightToggle)
+        snapshot.lightMode = 3
+        await coord.triggerCustomHotkey(.ambientLightCycle)
+        let writes = await session.writes
+        XCTAssertTrue(writes.contains("g_video__vid_local_dimming=0"))
+        XCTAssertTrue(writes.contains("g_video__vid_local_dimming=2"))
+        XCTAssertEqual(writes.filter { $0.hasPrefix("light=") }, ["light=off", "light=solid", "light=off"])
+    }
+
+    func testIgnoredAndFailedHotkeysLogAtCorrectLevels() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, isMonitorAttached: { true })
+        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.showHUD = { _, _ in }
+        var levels: [LogLevel] = []
+        coord.onLog = { level, _ in levels.append(level) }
+        coord.canControlProvider = { false }
+        await coord.triggerCustomHotkey(.ambientLightCycle)
+        XCTAssertEqual(levels, [.warn])
+        coord.canControlProvider = { true }
+        await session.setFailWrites(true)
+        await coord.triggerCustomHotkey(.localDimmingCycle)
+        XCTAssertEqual(levels.last, .error)
+    }
+}

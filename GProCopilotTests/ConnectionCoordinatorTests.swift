@@ -1,0 +1,527 @@
+import XCTest
+@testable import GProCopilot
+
+private final class ConnectionCallRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+
+    func append(_ entry: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.append(entry)
+    }
+
+    var values: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
+}
+
+@MainActor
+final class ConnectionCoordinatorTests: XCTestCase {
+    private actor StubSession: MonitorSessionProtocol {
+        var state: MonitorSessionState = .disconnected
+        var connectError: Error?
+        private(set) var connectCalls: [(AgentEndpoint, AgentCredentials)] = []
+        private(set) var disconnectCount = 0
+        private var continuations: [UUID: AsyncStream<MonitorSessionEvent>.Continuation] = [:]
+
+        func setConnectError(_ error: Error?) { connectError = error }
+
+        func subscribe() async -> AsyncStream<MonitorSessionEvent> {
+            let id = UUID()
+            return AsyncStream { c in
+                continuations[id] = c
+                // 与生产实现一致：只推送订阅之后的变化；初始状态由 state 读取。
+                c.onTermination = { _ in Task { await self.remove(id) } }
+            }
+        }
+
+        private func remove(_ id: UUID) { continuations.removeValue(forKey: id) }
+
+        func connect(to endpoint: AgentEndpoint,
+                     credentials: AgentCredentials) async throws -> MonitorCapabilities {
+            connectCalls.append((endpoint, credentials))
+            if let connectError {
+                state = .failed(connectError.localizedDescription)
+                for c in continuations.values { c.yield(.stateChanged(state)) }
+                throw connectError
+            }
+            state = .connected(endpoint, .full)
+            for c in continuations.values { c.yield(.stateChanged(state)) }
+            return .full
+        }
+
+        func disconnect() async {
+            disconnectCount += 1
+            state = .disconnected
+            for c in continuations.values { c.yield(.stateChanged(state)) }
+        }
+
+        func ping() async throws -> TimeInterval { 0.005 }
+        func fetchState() async throws -> MonitorDeviceState { MonitorDeviceState() }
+        func setVolume(_ value: Int, unmute: Bool) async throws -> MonitorDeviceState { MonitorDeviceState() }
+        func setMuted(_ muted: Bool) async throws -> MonitorDeviceState { MonitorDeviceState() }
+        func setBacklight(_ value: Int) async throws -> Int { value }
+        func rampBacklight(to value: Int, durationMs: Int) async throws {}
+        func getSettings(_ keys: [String]) async throws -> [String: String] { [:] }
+        func setSetting(_ key: String, value: String) async throws {}
+        func jniBatchGet(_ keys: [String]) async throws -> [String: String] { [:] }
+        func jniSet(_ key: String, value: Int, upd: Int) async throws {}
+        func jniColorGains(red: Int, green: Int, blue: Int) async throws {}
+        func jniHdrToneMapping(_ value: Int, upd: Int) async throws {}
+        func setColorfulLed(mode: String, illumination: Int?, colorTemp: Int?, colorValue: Int?) async throws {}
+        func refreshPq() async throws {}
+        func switchSource(_ input: Int) async throws {}
+    }
+
+    private final class InMemoryCredentialsStore: AgentCredentialsStore {
+        private var store: [String: AgentCredentials] = [:]
+        private(set) var deletedDeviceIds: [String] = []
+
+        func save(_ credentials: AgentCredentials) throws {
+            store[credentials.deviceId] = credentials
+        }
+
+        func load(deviceId: String) throws -> AgentCredentials? {
+            store[deviceId]
+        }
+
+        func delete(deviceId: String) throws {
+            deletedDeviceIds.append(deviceId)
+            store.removeValue(forKey: deviceId)
+        }
+    }
+
+    private func makeDefaults() -> UserDefaults {
+        let suite = "ConnectionCoordinatorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+
+    private func makeCredentials(deviceByte: UInt8) throws -> AgentCredentials {
+        try AgentCredentials(
+            deviceId: String(repeating: String(format: "%02x", deviceByte), count: 16),
+            token: String(repeating: "ab", count: 32))
+    }
+
+    private nonisolated func makeXMI3009Result() -> MonitorEDIDReadResult {
+        .available(MonitorEDIDIdentity(
+            manufacturer: "XMI",
+            productID: 0x3009,
+            productName: "Mi Monitor",
+            edidUUID: "test-uuid"))
+    }
+
+    func testSetupUsesCurrentBuildVariantPort() async throws {
+        let session = StubSession()
+        let credentials = try makeCredentials(deviceByte: 0x42)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: InMemoryCredentialsStore(),
+            defaults: makeDefaults(),
+            provisionHandler: { _, package, _ in .success(package) },
+            pairingHandler: { _, _ in .success(credentials) },
+            edidReader: { .unavailable })
+
+        await coord.setupMonitor(MonitorCandidate(
+            host: "192.0.2.42", model: "MiTV-GPro", manufacturer: "Xiaomi", serial: nil))
+
+        let calls = await session.connectCalls
+        XCTAssertNil(coord.setupError)
+        #if DEBUG
+        XCTAssertEqual(calls.first?.0.port, 39877)
+        XCTAssertEqual(coord.savedMonitor?.port, 39877)
+        #else
+        XCTAssertEqual(calls.first?.0.port, 39876)
+        XCTAssertEqual(coord.savedMonitor?.port, 39876)
+        #endif
+    }
+
+    func testSetupPairsWithBuildPackageNotProvisionedModel() async throws {
+        let calls = ConnectionCallRecorder()
+        let credentials = try makeCredentials(deviceByte: 0x43)
+        let coord = ConnectionCoordinator(
+            session: StubSession(),
+            credentialsStore: InMemoryCredentialsStore(),
+            defaults: makeDefaults(),
+            provisionHandler: { _, _, _ in .success("MiTV-MFFU1") },
+            pairingHandler: { _, package in
+                calls.append(package)
+                return .success(credentials)
+            },
+            edidReader: { .unavailable })
+
+        await coord.setupMonitor(MonitorCandidate(
+            host: "192.0.2.43", model: "MiTV-MFFU1", manufacturer: "Xiaomi", serial: nil))
+
+        #if DEBUG
+        XCTAssertEqual(calls.values, ["com.silencelee.agent.debug"])
+        XCTAssertEqual(coord.savedMonitor?.packageName, "com.silencelee.agent.debug")
+        #else
+        XCTAssertEqual(calls.values, ["com.silencelee.agent"])
+        XCTAssertEqual(coord.savedMonitor?.packageName, "com.silencelee.agent")
+        #endif
+        XCTAssertNil(coord.setupError)
+    }
+
+    func testDiscoverRanksSavedMonitorFirst() async {
+        let defaults = makeDefaults()
+        let saved = SavedMonitor(
+            host: "192.0.2.30",
+            port: 39876,
+            deviceId: "dev-30",
+            model: "MiTV-GPro",
+            adbSerial: "SN-30",
+            packageName: AgentIdentity.package)
+        MonitorConnectionPreferences.save(saved, to: defaults)
+
+        let session = StubSession()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: InMemoryCredentialsStore(),
+            defaults: defaults,
+            discoverHandler: {
+                [
+                    MonitorCandidate(host: "192.0.2.10", model: "MiTV-Other", manufacturer: "Xiaomi", serial: "SN-10"),
+                    MonitorCandidate(host: "192.0.2.30", model: "MiTV-GPro", manufacturer: "Xiaomi", serial: "SN-30"),
+                ]
+            },
+            edidReader: { .unavailable })
+
+        await coord.discoverMonitors()
+
+        XCTAssertEqual(coord.candidates.map(\.host), ["192.0.2.30", "192.0.2.10"])
+        XCTAssertFalse(coord.isDiscovering)
+    }
+
+    func testSetupProvisionsPairsConnectsAndSavesMonitorWithEDIDProfile() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let provisionedHosts = ConnectionCallRecorder()
+        let pairedPackages = ConnectionCallRecorder()
+        let credentials = try makeCredentials(deviceByte: 0x20)
+
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { host, _, _ in
+                provisionedHosts.append(host)
+                return .success(AgentIdentity.package)
+            },
+            pairingHandler: { host, package in
+                pairedPackages.append("\(host)|\(package)")
+                return .success(credentials)
+            },
+            edidReader: { self.makeXMI3009Result() })
+
+        await coord.start()
+        let candidate = MonitorCandidate(
+            host: "192.0.2.20",
+            model: "MiTV-GPro",
+            manufacturer: "Xiaomi",
+            serial: "SN-20")
+        await coord.setupMonitor(candidate)
+
+        XCTAssertEqual(provisionedHosts.values, ["192.0.2.20"])
+        XCTAssertEqual(pairedPackages.values, ["192.0.2.20|\(AgentIdentity.package)"])
+        XCTAssertNil(coord.setupError)
+        XCTAssertEqual(coord.savedMonitor?.host, "192.0.2.20")
+        XCTAssertEqual(coord.savedMonitor?.deviceId, credentials.deviceId)
+        XCTAssertEqual(coord.savedMonitor?.profile?.modelID, MonitorModelRegistry.gPro27U2026.id)
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.gPro27U2026)
+        XCTAssertEqual(coord.monitorEDIDIdentifier, "XMI3009")
+        XCTAssertTrue(coord.isMonitorAttachedToMac)
+        XCTAssertEqual(MonitorConnectionPreferences.load(from: defaults)?.deviceId, credentials.deviceId)
+        XCTAssertEqual(try credsStore.load(deviceId: credentials.deviceId), credentials)
+
+        let calls = await session.connectCalls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.1, credentials)
+    }
+
+    func testRestoreConnectsWithSavedCredentialsWithoutADB() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let credentials = try makeCredentials(deviceByte: 0x11)
+        try credsStore.save(credentials)
+
+        let saved = SavedMonitor(
+            host: "192.0.2.20",
+            port: 39876,
+            deviceId: credentials.deviceId,
+            model: "MiTV-GPro",
+            adbSerial: "SN-20",
+            packageName: AgentIdentity.package,
+            profile: MonitorProfile.make(from: makeXMI3009Result()))
+        MonitorConnectionPreferences.save(saved, to: defaults)
+
+        let provisionCalls = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { _, _, _ in
+                provisionCalls.append("provision")
+                return .success(AgentIdentity.package)
+            },
+            edidReader: { self.makeXMI3009Result() })
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+
+        XCTAssertTrue(provisionCalls.values.isEmpty, "日常重连不应调用 ADB 配置")
+        XCTAssertNil(coord.setupError)
+        let calls = await session.connectCalls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.0.canonicalHost, "192.0.2.20")
+        XCTAssertEqual(calls.first?.1, credentials)
+        XCTAssertEqual(coord.savedMonitor?.profile?.modelID,
+                       MonitorModelRegistry.gPro27U2026.id)
+        XCTAssertEqual(coord.authenticatedEndpoint?.canonicalHost, "192.0.2.20")
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.gPro27U2026)
+    }
+
+    func testRestoreFailsWithoutCredentialsAndDoesNotConnect() async throws {
+        let defaults = makeDefaults()
+        let session = StubSession()
+        let saved = SavedMonitor(
+            host: "192.0.2.20",
+            port: 39876,
+            deviceId: String(repeating: "ab", count: 16),
+            model: "MiTV-GPro",
+            adbSerial: "SN-20",
+            packageName: AgentIdentity.package)
+        MonitorConnectionPreferences.save(saved, to: defaults)
+
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: InMemoryCredentialsStore(),
+            defaults: defaults,
+            edidReader: { .unavailable })
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+
+        XCTAssertNotNil(coord.setupError)
+        let calls = await session.connectCalls
+        XCTAssertTrue(calls.isEmpty, "缺少凭据时不应尝试连接")
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.unidentified)
+    }
+
+    func testForgetDisconnectsClearsSavedMonitorAndDeletesCredentials() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let credentials = try makeCredentials(deviceByte: 0x20)
+        try credsStore.save(credentials)
+
+        let saved = SavedMonitor(
+            host: "192.0.2.20",
+            port: 39876,
+            deviceId: credentials.deviceId,
+            model: "MiTV-GPro",
+            adbSerial: "SN-20",
+            packageName: AgentIdentity.package,
+            profile: MonitorProfile.make(from: makeXMI3009Result()))
+        MonitorConnectionPreferences.save(saved, to: defaults)
+
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { self.makeXMI3009Result() })
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.gPro27U2026)
+
+        await coord.forgetSavedMonitor()
+
+        XCTAssertNil(coord.savedMonitor)
+        XCTAssertNil(MonitorConnectionPreferences.load(from: defaults))
+        XCTAssertEqual(credsStore.deletedDeviceIds, [credentials.deviceId])
+        XCTAssertNil(try credsStore.load(deviceId: credentials.deviceId))
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.unidentified)
+        let disconnected = await session.state
+        XCTAssertEqual(disconnected, .disconnected)
+    }
+
+    func testSetupMonitorDisconnectsExistingSessionBeforeProvisioning() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let firstCredentials = try makeCredentials(deviceByte: 0x31)
+        let secondCredentials = try AgentCredentials(
+            deviceId: firstCredentials.deviceId,
+            token: String(repeating: "cd", count: 32))
+        try credsStore.save(firstCredentials)
+
+        let saved = SavedMonitor(
+            host: "192.0.2.20",
+            port: Int(AgentIdentity.port),
+            deviceId: firstCredentials.deviceId,
+            model: "MiTV-GPro",
+            adbSerial: "SN-20",
+            packageName: AgentIdentity.package)
+        MonitorConnectionPreferences.save(saved, to: defaults)
+
+        let events = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { _, package, _ in
+                events.append("provision")
+                return .success(package)
+            },
+            pairingHandler: { _, _ in
+                events.append("pair")
+                return .success(secondCredentials)
+            },
+            edidReader: { .unavailable })
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+        let disconnectsBefore = await session.disconnectCount
+        XCTAssertEqual(disconnectsBefore, 0)
+
+        let candidate = MonitorCandidate(
+            host: "192.0.2.20", model: "MiTV-GPro", manufacturer: "Xiaomi", serial: "SN-20")
+        await coord.setupMonitor(candidate)
+
+        let disconnectsAfter = await session.disconnectCount
+        XCTAssertEqual(disconnectsAfter, 1, "已连接态重新配置前应先主动断开旧会话")
+        XCTAssertEqual(events.values, ["provision", "pair"])
+        XCTAssertTrue(coord.isConnected)
+        XCTAssertNil(coord.setupError)
+        let calls = await session.connectCalls
+        XCTAssertEqual(calls.last?.1, secondCredentials)
+    }
+
+    func testForgetSavedMonitorClearsCandidatesAndAllowsReSetup() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let candidate = MonitorCandidate(
+            host: "192.0.2.20", model: "MiTV-GPro", manufacturer: "Xiaomi", serial: "SN-20")
+        let firstCredentials = try makeCredentials(deviceByte: 0x41)
+        let secondCredentials = try AgentCredentials(
+            deviceId: firstCredentials.deviceId,
+            token: String(repeating: "ef", count: 32))
+        final class CounterBox: @unchecked Sendable { var value = 0 }
+        let pairCount = CounterBox()
+
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            discoverHandler: { [candidate] },
+            provisionHandler: { _, package, _ in .success(package) },
+            pairingHandler: { _, _ in
+                pairCount.value += 1
+                return .success(pairCount.value == 1 ? firstCredentials : secondCredentials)
+            },
+            edidReader: { .unavailable })
+
+        await coord.start()
+        await coord.discoverMonitors()
+        await coord.setupMonitor(candidate)
+        XCTAssertTrue(coord.isConnected)
+        XCTAssertTrue(coord.candidates.isEmpty, "连接成功后应清空候选列表，卡片切换为已连接状态")
+
+        await coord.discoverMonitors()
+        XCTAssertFalse(coord.candidates.isEmpty)
+
+        await coord.forgetSavedMonitor()
+        XCTAssertNil(coord.savedMonitor)
+        XCTAssertTrue(coord.candidates.isEmpty, "忘记显示器后应清空候选列表，回到初始搜索状态")
+        XCTAssertFalse(coord.isSetupInProgress)
+        XCTAssertFalse(coord.isConnected)
+
+        await coord.discoverMonitors()
+        XCTAssertEqual(coord.candidates, [candidate])
+        await coord.setupMonitor(candidate)
+        XCTAssertTrue(coord.isConnected)
+        XCTAssertTrue(coord.candidates.isEmpty, "忘记后重新配对成功也应清空候选列表")
+        XCTAssertNil(coord.setupError)
+        XCTAssertEqual(coord.savedMonitor?.host, candidate.host)
+        XCTAssertEqual(try credsStore.load(deviceId: secondCredentials.deviceId), secondCredentials)
+    }
+
+    func testRestoreClearsCandidatesOnSuccessAndSetupFailureKeepsCandidates() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let candidate = MonitorCandidate(
+            host: "192.0.2.20", model: "MiTV-GPro", manufacturer: "Xiaomi", serial: "SN-20")
+        let credentials = try makeCredentials(deviceByte: 0x51)
+
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            discoverHandler: { [candidate] },
+            provisionHandler: { _, package, _ in .success(package) },
+            pairingHandler: { _, _ in .success(credentials) },
+            edidReader: { .unavailable })
+
+        await coord.start()
+        await coord.discoverMonitors()
+        await session.setConnectError(MonitorSessionError.connectionFailed("boom"))
+        await coord.setupMonitor(candidate)
+        XCTAssertFalse(coord.isConnected)
+        XCTAssertEqual(coord.candidates, [candidate], "连接失败时应保留候选列表便于重试")
+
+        await session.setConnectError(nil)
+        await coord.setupMonitor(candidate)
+        XCTAssertTrue(coord.isConnected)
+        XCTAssertTrue(coord.candidates.isEmpty)
+
+        await coord.discoverMonitors()
+        XCTAssertEqual(coord.candidates, [candidate])
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+        XCTAssertTrue(coord.candidates.isEmpty, "重新连接成功后应清空候选列表回到已连接状态")
+    }
+
+    // MARK: - 自动设备匹配
+
+    func testAutoMatchKeywordsAndInclusionRules() {
+        XCTAssertEqual(
+            MonitorAutoMatch.keywords(edidProductName: "Mi Monitor",
+                                      modelName: "G Pro 27U 2026",
+                                      registryProductName: "Mi Monitor"),
+            ["Mi Monitor", "G Pro 27U 2026"])
+        XCTAssertEqual(
+            MonitorAutoMatch.keywords(edidProductName: "  Mi Monitor ",
+                                      modelName: "mi monitor",
+                                      registryProductName: "Mi Monitor"),
+            ["Mi Monitor"])
+        XCTAssertEqual(
+            MonitorAutoMatch.keywords(edidProductName: nil,
+                                      modelName: nil,
+                                      registryProductName: "Mi Monitor"),
+            ["Mi Monitor"])
+
+        let screenKeywords = ["Mi Monitor", "G Pro 27U 2026"]
+        XCTAssertTrue(MonitorAutoMatch.matches("Mi Monitor", keywords: screenKeywords))
+        XCTAssertTrue(MonitorAutoMatch.matches("G Pro 27U 2026", keywords: screenKeywords))
+        XCTAssertFalse(MonitorAutoMatch.matches("Built-in Retina Display", keywords: screenKeywords))
+
+        XCTAssertTrue(MonitorAutoMatch.matches("Mi Monitor", keywords: ["Mi Monitor"]))
+        XCTAssertTrue(MonitorAutoMatch.matches("Mi Monitor (eqMac)", keywords: ["Mi Monitor"]))
+        XCTAssertFalse(MonitorAutoMatch.matches("MacBook Air Speakers", keywords: ["Mi Monitor"]))
+        XCTAssertFalse(MonitorAutoMatch.matches(nil, keywords: ["Mi Monitor"]))
+        XCTAssertFalse(MonitorAutoMatch.matches("", keywords: ["Mi Monitor"]))
+
+        XCTAssertTrue(MonitorAutoMatch.matches("MacBook Air Speakers", keywords: []))
+        XCTAssertTrue(MonitorAutoMatch.matches(nil, keywords: []))
+    }
+}

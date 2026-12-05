@@ -1,0 +1,443 @@
+import XCTest
+@testable import GProCopilot
+
+final class MonitorSessionTests: XCTestCase {
+    private static let credentials = try! AgentCredentials(
+        deviceId: String(repeating: "a", count: 32),
+        token: String(repeating: "b", count: 64))
+
+    private final class MockAgentClientSession: AgentClientSession {
+        var isAuthenticated = false
+        var serverCaps: [String: Any]?
+        var connectError: Error?
+        var commandHandler: ((String, [String: Any]) throws -> AgentCommandResult)?
+        var lightTimeout: TimeInterval?
+        private(set) var sentCommands: [(String, [String: Any])] = []
+        private(set) var closeCount = 0
+
+        var stateEventHandler: ((AgentStateEvent) -> Void)?
+        var failureHandler: ((AgentClientError) -> Void)?
+
+        func connect() throws {
+            if let connectError { throw connectError }
+            isAuthenticated = true
+        }
+
+        func close() {
+            closeCount += 1
+            isAuthenticated = false
+        }
+
+        func sendCommand(_ cmd: String, params: [String: Any],
+                         timeout: TimeInterval?) throws -> AgentCommandResult {
+            sentCommands.append((cmd, params))
+            if cmd == "light.set" { lightTimeout = timeout }
+            if let commandHandler {
+                return try commandHandler(cmd, params)
+            }
+            return AgentCommandResult(body: [:])
+        }
+
+        func setStateEventHandler(_ handler: ((AgentStateEvent) -> Void)?) {
+            stateEventHandler = handler
+        }
+
+        func setFailureHandler(_ handler: ((AgentClientError) -> Void)?) {
+            self.failureHandler = handler
+        }
+    }
+
+    private final class MockFactory: AgentClientSessionFactory {
+        var nextSession: MockAgentClientSession
+        init(_ session: MockAgentClientSession) { self.nextSession = session }
+        func makeSession(for endpoint: AgentEndpoint,
+                         credentials: AgentCredentials) -> AgentClientSession {
+            nextSession
+        }
+    }
+
+    private func makeEndpoint() throws -> AgentEndpoint {
+        try AgentEndpoint(host: "192.0.2.20", port: 39876)
+    }
+
+    func testLightCommandEncodesOptionalParametersAndColdStartTimeout() async throws {
+        let mock = MockAgentClientSession()
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        try await session.setColorfulLed(mode: "lighting", illumination: 9, colorTemp: 1, colorValue: nil)
+        let lighting = try XCTUnwrap(mock.sentCommands.last { $0.0 == "light.set" }?.1)
+        XCTAssertEqual(lighting["mode"] as? String, "lighting")
+        XCTAssertEqual(lighting["illumination"] as? Int, 9)
+        XCTAssertEqual(lighting["colorTemp"] as? Int, 1)
+        XCTAssertNil(lighting["colorValue"])
+        XCTAssertEqual(mock.lightTimeout, 12)
+        try await session.setColorfulLed(mode: "solid", illumination: nil, colorTemp: nil, colorValue: 3)
+        let solid = try XCTUnwrap(mock.sentCommands.last { $0.0 == "light.set" }?.1)
+        XCTAssertEqual(solid["colorValue"] as? Int, 3)
+        XCTAssertNil(solid["illumination"])
+        XCTAssertNil(solid["colorTemp"])
+    }
+
+    func testLightTransactFalseThrowsDeviceNote() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { cmd, _ in
+            AgentCommandResult(body: cmd == "light.set" ? ["transact": false, "note": "HIDL unavailable"] : [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        do {
+            try await session.setColorfulLed(mode: "off", illumination: nil, colorTemp: nil, colorValue: nil)
+            XCTFail("transact:false must fail")
+        } catch let error as MonitorSessionError {
+            XCTAssertEqual(error, .commandFailed("HIDL unavailable"))
+        }
+    }
+
+    func testLightCapabilityDefaultsToSupportedAndParsesExplicitFlags() {
+        XCTAssertTrue(MonitorCapabilities.parse(from: nil).colorfulLed)
+        XCTAssertTrue(MonitorCapabilities.parse(from: [:]).colorfulLed)
+        XCTAssertTrue(MonitorCapabilities.parse(from: ["colorfulLed": 1]).colorfulLed)
+        XCTAssertTrue(MonitorCapabilities.parse(from: ["colorfulLed": true]).colorfulLed)
+        XCTAssertFalse(MonitorCapabilities.parse(from: ["colorfulLed": 0]).colorfulLed)
+        XCTAssertFalse(MonitorCapabilities.parse(from: ["colorfulLed": false]).colorfulLed)
+        XCTAssertFalse(MonitorCapabilities.parse(from: ["colorfulLed": "yes"]).colorfulLed)
+    }
+
+    func testLightCapabilityDisabledRejectsWithoutSending() async throws {
+        let mock = MockAgentClientSession()
+        mock.serverCaps = ["colorfulLed": 0]
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        do {
+            try await session.setColorfulLed(mode: "off", illumination: nil, colorTemp: nil, colorValue: nil)
+            XCTFail("unsupported capability must fail")
+        } catch let error as MonitorSessionError {
+            XCTAssertEqual(error, .unsupportedCapability("light.set"))
+        }
+        XCTAssertFalse(mock.sentCommands.contains { $0.0 == "light.set" })
+    }
+
+    func testConnectParsesCapabilitiesAndUpdatesState() async throws {
+        let mock = MockAgentClientSession()
+        mock.serverCaps = [
+            "versionCode": 7,
+            "versionName": "1.7.0",
+            "jniExec": 1,
+            "jniWrite": 1,
+            "pqRefresh": 1,
+            "backlightRamp": 1,
+            "sourceSwitch": 0,
+            "stateEvents": 1,
+        ]
+        let session = MonitorSession(factory: MockFactory(mock))
+        let endpoint = try makeEndpoint()
+
+        let caps = try await session.connect(to: endpoint, credentials: Self.credentials)
+        XCTAssertEqual(caps.versionCode, 7)
+        XCTAssertEqual(caps.versionName, "1.7.0")
+        XCTAssertTrue(caps.jniRead)
+        XCTAssertTrue(caps.jniWrite)
+        XCTAssertTrue(caps.backlightRamp)
+        XCTAssertFalse(caps.sourceSwitch)
+
+        let state = await session.state
+        XCTAssertEqual(state, .connected(endpoint, caps))
+
+        // 不支持的能力会直接抛出 unsupportedCapability
+        do {
+            try await session.switchSource(23)
+            XCTFail("应拒绝不支持的 sourceSwitch")
+        } catch let error as MonitorSessionError {
+            XCTAssertEqual(error, .unsupportedCapability("source.switch"))
+        }
+
+        await session.disconnect()
+        let disconnectedState = await session.state
+        XCTAssertEqual(disconnectedState, .disconnected)
+    }
+
+    func testTypedCommandsEncodeParamsAndDecodeResponses() async throws {
+        let mock = MockAgentClientSession()
+        mock.serverCaps = nil // 默认全能力
+        mock.commandHandler = { cmd, _ in
+            switch cmd {
+            case "state", "volume.set", "volume.mute":
+                return AgentCommandResult(body: [
+                    "volume": 42, "muted": false, "backlight": 80,
+                ])
+            case "backlight.set":
+                return AgentCommandResult(body: ["backlight": 65])
+            case "setting.getBatch":
+                return AgentCommandResult(body: [
+                    "values": ["picture_mode": "14", "picture_backlight": 65],
+                ])
+            case "jni.batchGet":
+                return AgentCommandResult(body: ["values": ["g_video__clr_temp": "2"]])
+            default:
+                return AgentCommandResult(body: [:])
+            }
+        }
+
+        let session = MonitorSession(factory: MockFactory(mock))
+        let endpoint = try makeEndpoint()
+        _ = try await session.connect(to: endpoint, credentials: Self.credentials)
+
+        let st = try await session.fetchState()
+        XCTAssertEqual(st, MonitorDeviceState(volume: 42, muted: false, backlight: 80))
+
+        let vol = try await session.setVolume(42, unmute: true)
+        XCTAssertEqual(vol.volume, 42)
+        XCTAssertEqual(vol.muted, false)
+
+        let bl = try await session.setBacklight(65)
+        XCTAssertEqual(bl, 65)
+
+        let settings = try await session.getSettings(["picture_mode", "picture_backlight"])
+        XCTAssertEqual(settings["picture_mode"], "14")
+        XCTAssertEqual(settings["picture_backlight"], "65")
+
+        let jni = try await session.jniBatchGet(["g_video__clr_temp"])
+        XCTAssertEqual(jni["g_video__clr_temp"], "2")
+
+        try await session.jniSet("g_video__clr_temp", value: 2, upd: 3)
+        try await session.refreshPq()
+        XCTAssertTrue(mock.sentCommands.contains { $0.0 == "jni.set" })
+        XCTAssertTrue(mock.sentCommands.contains { $0.0 == "pq.refresh" })
+    }
+
+    func testCommandsFailWhenNotConnected() async {
+        let mock = MockAgentClientSession()
+        let session = MonitorSession(factory: MockFactory(mock))
+
+        do {
+            _ = try await session.fetchState()
+            XCTFail("未连接时应抛出 notConnected")
+        } catch let error as MonitorSessionError {
+            XCTAssertEqual(error, .notConnected)
+        } catch {
+            XCTFail("意外错误: \(error)")
+        }
+    }
+
+    func testDeviceEventBroadcastsToSubscribers() async throws {
+        let mock = MockAgentClientSession()
+        let session = MonitorSession(factory: MockFactory(mock))
+        let stream = await session.subscribe()
+        let endpoint = try makeEndpoint()
+
+        _ = try await session.connect(to: endpoint, credentials: Self.credentials)
+
+        let expectation = expectation(description: "收到设备状态推送")
+        let task = Task {
+            for await event in stream {
+                if case .deviceState(let st, let source) = event,
+                   st.volume == 55, source == "device" {
+                    expectation.fulfill()
+                    break
+                }
+            }
+        }
+
+        mock.stateEventHandler?(AgentStateEvent(
+            seq: 1, ts: 1000, source: "device",
+            volume: 55, muted: false, backlight: 70))
+
+        await fulfillment(of: [expectation], timeout: 2.0)
+        task.cancel()
+    }
+
+    func testClientRejectionPropagatesAsCommandFailure() async throws {
+        let mock = MockAgentClientSession()
+        mock.serverCaps = nil
+        mock.commandHandler = { cmd, _ in
+            if cmd == "jni.set" {
+                throw AgentClientError.requestRejected("jni rejected")
+            }
+            return AgentCommandResult(body: [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        do {
+            try await session.jniSet("g_video__vid_local_dimming", value: 2, upd: 3)
+            XCTFail("客户端抛 requestRejected 时应转成 commandFailed")
+        } catch let error as MonitorSessionError {
+            XCTAssertEqual(error, .commandFailed("jni rejected"))
+        }
+    }
+
+    func testDisconnectClosesSessionWithoutWaitingForBlockedCommand() async throws {
+        let mock = MockAgentClientSession()
+        mock.serverCaps = nil
+        let commandStarted = DispatchSemaphore(value: 0)
+        let releaseCommand = DispatchSemaphore(value: 0)
+        mock.commandHandler = { cmd, _ in
+            if cmd == "state" {
+                commandStarted.signal()
+                _ = releaseCommand.wait(timeout: .now() + 5.0)
+                return AgentCommandResult(body: ["volume": 10])
+            }
+            return AgentCommandResult(body: [:])
+        }
+
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        let inFlight = Task { try await session.fetchState() }
+        XCTAssertEqual(commandStarted.wait(timeout: .now() + 2.0), .success)
+
+        // disconnect 应立即关闭底层 session，而不是排在被阻塞的 sendCommand 后面
+        await session.disconnect()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(mock.closeCount, 1, "disconnect 应立即触发底层 close() 以打断阻塞 IO")
+
+        // 放行旧命令后，旧命令的成功返回必须被代次检查拒绝
+        releaseCommand.signal()
+        do {
+            _ = try await inFlight.value
+            XCTFail("会话已断开后，滞后返回的旧命令结果不应被当作成功")
+        } catch let error as MonitorSessionError {
+            XCTAssertEqual(error, .notConnected)
+        }
+    }
+
+    func testTransactFalseIsTreatedAsFailure() async throws {
+        let mock = MockAgentClientSession()
+        mock.serverCaps = nil
+        mock.commandHandler = { cmd, _ in
+            if cmd == "jni.set" {
+                return AgentCommandResult(body: [
+                    "transact": false,
+                    "note": "JNI timeout waiting for result",
+                ])
+            }
+            return AgentCommandResult(body: [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        do {
+            try await session.jniSet("g_video__vid_od_response_time", value: 2, upd: 3)
+            XCTFail("transact:false 应视为命令失败")
+        } catch let error as MonitorSessionError {
+            XCTAssertEqual(error, .commandFailed("JNI timeout waiting for result"))
+        }
+    }
+
+    func testClientTimeoutErrorProducesReadableMessage() async throws {
+        let mock = MockAgentClientSession()
+        mock.serverCaps = nil
+        mock.commandHandler = { cmd, _ in
+            if cmd == "jni.set" {
+                throw AgentClientError.requestTimeout
+            }
+            return AgentCommandResult(body: [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        do {
+            try await session.jniSet("g_video__vid_od_response_time", value: 2, upd: 3)
+            XCTFail("超时应抛出错误")
+        } catch let error as MonitorSessionError {
+            XCTAssertFalse(error.localizedDescription.contains("AgentClientError"),
+                           "错误信息应对用户可读：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - 声音 / USB-C / 桌面态
+
+    func testSoundEffectCommandsEncodeAndParse() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { cmd, params in
+            if cmd == "soundEffectGet" {
+                return AgentCommandResult(body: [
+                    "activeModeId": 4, "dapSurround": 0, "dapDialogueEnhance": 5,
+                    "dapBassEnhance": 0, "eqLevels": [-5, -3, 2, 2, -2],
+                    "outputDevice": 8,
+                ])
+            }
+            if cmd == "soundEffectSet" {
+                return AgentCommandResult(body: [
+                    "activeModeId": 100,
+                    "dapSurround": params["dapSurround"] ?? 0,
+                    "dapDialogueEnhance": 0,
+                    "dapBassEnhance": 0,
+                    "eqLevels": [0, 0, 0, 0, 0],
+                    "outputDevice": 0,
+                ])
+            }
+            return AgentCommandResult(body: [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        let state = try await session.soundEffectGet()
+        XCTAssertEqual(state.activeModeId, 4)
+        XCTAssertEqual(state.eqLevels, [-5, -3, 2, 2, -2])
+        XCTAssertEqual(state.outputDevice, 8)
+
+        let updated = try await session.soundEffectSet(["dapSurround": 7])
+        XCTAssertEqual(updated.activeModeId, 100)
+        let sent = try XCTUnwrap(mock.sentCommands.last { $0.0 == "soundEffectSet" }?.1)
+        XCTAssertEqual(sent["dapSurround"] as? Int, 7)
+    }
+
+    func testLegacyAgentWithoutSoundCapabilityIsRejected() async throws {
+        let mock = MockAgentClientSession()
+        mock.serverCaps = ["versionCode": 8, "versionName": "1.6"]
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        do {
+            _ = try await session.soundEffectGet()
+            XCTFail("旧版 Agent 不应声明声音能力")
+        } catch let error as MonitorSessionError {
+            guard case .unsupportedCapability = error else {
+                return XCTFail("unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testSystemSettingsNamespaceAndUsbCEncoding() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { cmd, _ in
+            if cmd == "setting.getBatch" {
+                return AgentCommandResult(body: [
+                    "values": ["current_usb_c_type": "4",
+                               "current_usb_power_supply": "6"],
+                ])
+            }
+            return AgentCommandResult(body: [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        let values = try await session.getSettings(
+            ["current_usb_c_type", "current_usb_power_supply"], namespace: "system")
+        XCTAssertEqual(values["current_usb_c_type"], "4")
+        let read = try XCTUnwrap(mock.sentCommands.last { $0.0 == "setting.getBatch" }?.1)
+        XCTAssertEqual(read["ns"] as? String, "system")
+
+        try await session.usbCSet(usbCType: 4, usbPowerSupply: nil)
+        let sent = try XCTUnwrap(mock.sentCommands.last { $0.0 == "usbCSet" }?.1)
+        XCTAssertEqual(sent["usbCType"] as? Int, 4)
+        XCTAssertNil(sent["usbPowerSupply"])
+    }
+
+    func testFetchStateRequestsDesktopDetection() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { cmd, _ in
+            AgentCommandResult(body: cmd == "state"
+                ? ["volume": 25, "muted": false, "desktopActive": true]
+                : [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        let state = try await session.fetchState(includeDesktop: true)
+        XCTAssertEqual(state.desktopActive, true)
+        let sent = try XCTUnwrap(mock.sentCommands.last { $0.0 == "state" }?.1)
+        XCTAssertEqual(sent["desktop"] as? Bool, true)
+    }
+}
