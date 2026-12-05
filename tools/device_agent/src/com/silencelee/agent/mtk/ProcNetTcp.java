@@ -2,6 +2,7 @@ package com.silencelee.agent.mtk;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.util.Locale;
 
 /**
@@ -14,11 +15,40 @@ public final class ProcNetTcp {
     private ProcNetTcp() {
     }
 
-    /** 在服务端视角的表中找到客户端那一行（local=对端地址/临时端口，rem=本地地址/守护端口）。 */
-    public static int findUid(BufferedReader reader, int localPort, int peerPort,
-                              String localAddress, String peerAddress) throws IOException {
-        String line = reader.readLine(); // 表头
-        int uid = -1;
+    private static final String IPV4_LOOPBACK = "0100007F";
+    private static final String MAPPED_LOOPBACK = "0000000000000000FFFF00000100007F";
+    private static final String IPV6_LOOPBACK = "00000000000000000000000001000000";
+    private static final int REJECTED = -2;
+
+    /**
+     * 联合两张表查客户端行（local=对端临时端口，rem=daemon 端口）。
+     * Java 的 Inet4Address 也可能对应 tcp6 的 IPv4-mapped 条目，不能据此二选一。
+     * 仅返回唯一且属于 expectedUid 的匹配；任一表读取失败须由调用方拒绝连接。
+     */
+    public static int findUid(BufferedReader tcp, BufferedReader tcp6, int localPort, int peerPort,
+                              InetAddress localAddress, InetAddress peerAddress, long expectedUid)
+            throws IOException {
+        if (expectedUid < 0 || localAddress == null || peerAddress == null
+                || !localAddress.isLoopbackAddress() || !peerAddress.isLoopbackAddress()) return -1;
+        int uid = scanUid(tcp, localPort, peerPort, tableAddress(localAddress, false),
+                tableAddress(peerAddress, false), -1);
+        uid = scanUid(tcp6, localPort, peerPort, tableAddress(localAddress, true),
+                tableAddress(peerAddress, true), uid);
+        return uid >= 0 && uid == expectedUid ? uid : -1;
+    }
+
+    private static String tableAddress(InetAddress address, boolean ipv6) {
+        String host = procAddress(address.getAddress());
+        if (IPV4_LOOPBACK.equals(host)) return ipv6 ? MAPPED_LOOPBACK : IPV4_LOOPBACK;
+        if (ipv6 && IPV6_LOOPBACK.equals(host)) return IPV6_LOOPBACK;
+        return null; // 不接受其他 127/8 地址或与当前 socket 不对应的地址族。
+    }
+
+    private static int scanUid(BufferedReader reader, int localPort, int peerPort,
+                               String localAddress, String peerAddress, int uid) throws IOException {
+        if (uid == REJECTED || localAddress == null || peerAddress == null) return uid;
+        reader.readLine(); // 表头
+        String line;
         while ((line = reader.readLine()) != null) {
             String[] fields = line.trim().split("\\s+");
             if (fields.length < 8) continue;
@@ -33,9 +63,10 @@ public final class ProcNetTcp {
             try {
                 rowUid = Integer.parseInt(fields[7]);
             } catch (NumberFormatException e) {
-                return -1;
+                return REJECTED;
             }
-            if (uid >= 0 && uid != rowUid) return -1;
+            // 与“无匹配”分开表示；不能被后续表中的合法行覆盖。
+            if (rowUid < 0 || (uid >= 0 && uid != rowUid)) return REJECTED;
             uid = rowUid;
         }
         return uid;

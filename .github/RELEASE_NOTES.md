@@ -1,10 +1,15 @@
-## GPro Copilot 1.0.0
+## GPro Copilot 1.0.1
 
 原生 macOS 显示器控制工具，仅面向 **Redmi G Pro 27U 2026**。
 
+### 本次修复
+
+- 修复双栈回环连接的 UID 校验，解决合法 Agent 连接被拒导致的音效模式、音效增强与均衡器读取失败，并恢复同链路的 JNI 控制。
+- 内置 Android Agent 升级至 **1.9（versionCode 11）**，保留严格的回环地址、连接状态、端口与 UID 校验。
+
 ### 安装
 
-下载 `GProCopilot-1.0.0-arm64.dmg` 与同名 `.sha256`，校验后打开 DMG，将 **GPro Copilot.app** 拖入 Applications。
+下载 `GProCopilot-1.0.1-arm64.dmg` 与同名 `.sha256`，校验后打开 DMG，将 **GPro Copilot.app** 拖入 Applications。
 
 ### 首次打开
 
