@@ -7,18 +7,32 @@
 
 > **注意**：本目录仅存放已签名的公开产物，**严禁将 `.p12` / `.keystore` 私钥或口令文件放入此目录**。
 
+## 当前产物：Agent 1.9（versionCode 11）
+
+- APK、`agent_version.txt` 与源码 `version.properties` 已对齐 **versionCode 11 / versionName 1.9**，包含双栈回环连接的 UID 校验修复。
+- 正式 APK SHA-256：`887ebc73a6cff19f863f5ef4a73157c7bebdf871768eaea346545e1452040636`。
+- 已交付产物通过 `verify_agent.sh release Resources/release_runtime` 的签名、正式包名、版本与既有公开证书指纹校验；无正式私钥的本地构建与日常 CI 可直接使用本目录产物。
+
 ## 何时需要更新此目录
 
-只有当修改了 `tools/device_agent/` 下的设备端源码并提升了 `version.properties` 中的版本号（当前为 **versionCode 10 / 1.8**）时，才需要同步更新这里的文件。
+修改设备端源码并提升 `tools/device_agent/version.properties` 的版本后，必须从同一份源码重新生成 APK，并同步对应的版本文件；不得只更新版本文件或绕过校验。
 
-在本地配置好 `GPRO_RELEASE_KEYSTORE` 与 `GPRO_RELEASE_KEYSTORE_PASS_FILE` 环境变量后，运行以下命令重新生成并校验：
+以下命令**仅由维护者在本机离线终端执行**。先在自己的终端配置已有的 `GPRO_RELEASE_KEYSTORE`、`GPRO_RELEASE_KEYSTORE_PASS_FILE`、`GPRO_RELEASE_KEY_ALIAS` 环境变量；口令文件权限须为 600 或 400，口令不能直接写入命令、源码或 Git：
 
 ```bash
-./tools/device_agent/build.sh --variant release --output .build/presigned-agent
-cp .build/presigned-agent/GProCopilotAgent.apk Resources/release_runtime/GProCopilotAgent.apk
-sed -n 's/^VERSION_CODE=//p' tools/device_agent/version.properties > Resources/release_runtime/agent_version.txt
-./Scripts/verify_agent.sh release Resources/release_runtime
-
+(
+  set -euo pipefail
+  : "${GPRO_RELEASE_KEYSTORE:?请先在本机配置正式签名环境}"
+  : "${GPRO_RELEASE_KEYSTORE_PASS_FILE:?请先在本机配置口令文件环境变量}"
+  : "${GPRO_RELEASE_KEY_ALIAS:?请先在本机配置正式签名别名}"
+  ./tools/device_agent/build.sh --variant release --output .build/presigned-agent
+  cp .build/presigned-agent/GProCopilotAgent.apk Resources/release_runtime/GProCopilotAgent.apk
+  sed -n 's/^VERSION_CODE=//p' tools/device_agent/version.properties > Resources/release_runtime/agent_version.txt
+  ./Scripts/verify_agent.sh release Resources/release_runtime
+  shasum -a 256 Resources/release_runtime/GProCopilotAgent.apk
+)
 ```
 
-构建脚本会强制校验 APK 的包名（`com.silencelee.agent`）、版本号以及 `Scripts/release-cert-sha256.txt` 中的公钥指纹。如果更换了新的签名证书，请同步更新该指纹文件。
+以上离线更新命令不安装 APK、不提交、不推送、不发布。更新产物后，须完成全量 CI 复验，再按维护者授权执行提交与版本发布。
+
+构建脚本会校验既有正式证书的公开指纹；`verify_agent.sh` 校验 APK 的包名（`com.silencelee.agent`）、签名、版本文件/源码版本及 `Scripts/release-cert-sha256.txt` 中的公钥指纹。本轮不更换签名身份或修改指纹文件。

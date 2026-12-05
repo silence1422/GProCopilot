@@ -185,7 +185,13 @@ public final class MtkDaemon {
     }
 
     private void handle(Socket socket) {
-        int peerUid = peerUid(socket);
+        InetAddress peer = socket.getInetAddress();
+        if (peer == null || !peer.isLoopbackAddress()) {
+            Log.w(TAG, "rejecting non-loopback peer");
+            try { socket.close(); } catch (Throwable ignored) { }
+            return;
+        }
+        int peerUid = peerUid(socket, expectedUid);
         if (expectedUid < 0 || peerUid != expectedUid) {
             Log.w(TAG, "rejecting peer uid=" + peerUid + " (expected " + expectedUid + ")");
             try { socket.close(); } catch (Throwable ignored) { }
@@ -466,23 +472,16 @@ public final class MtkDaemon {
         }
     }
 
-    /**
-     * 从 /proc/net/tcp(6) 反查已建立连接的对端 uid。
-     * 服务端的 local 端口是本进程，remote 端口是对端的临时端口；对端在
-     * /proc/net/tcp 里正以 (local=peerPort, remote=servicePort) 的形式出现。
-     */
-    static int peerUid(Socket socket) {
-        java.net.InetAddress local = socket.getLocalAddress();
-        java.net.InetAddress peer = socket.getInetAddress();
-        String file = local instanceof java.net.Inet6Address || peer instanceof java.net.Inet6Address
-                ? "/proc/net/tcp6" : "/proc/net/tcp";
-        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
-            return ProcNetTcp.findUid(reader, socket.getLocalPort(), socket.getPort(),
-                    ProcNetTcp.procAddress(local.getAddress()),
-                    ProcNetTcp.procAddress(peer.getAddress()));
+    /** 联合 IPv4 / IPv6 内核表查客户端 UID，包含 IPv4-mapped IPv6 回环条目。 */
+    static int peerUid(Socket socket, long expectedUid) {
+        try (BufferedReader tcp = new BufferedReader(new FileReader("/proc/net/tcp"));
+             BufferedReader tcp6 = new BufferedReader(new FileReader("/proc/net/tcp6"))) {
+            return ProcNetTcp.findUid(tcp, tcp6, socket.getLocalPort(), socket.getPort(),
+                    socket.getLocalAddress(), socket.getInetAddress(), expectedUid);
         } catch (Throwable ignored) {
+            // 任一表不可读时 fail closed，不能凭另一张表的部分结果放行。
+            return -1;
         }
-        return -1;
     }
 
     private static void setProp(String key, String value) {

@@ -24,12 +24,12 @@ class RuntimeValidationTests(unittest.TestCase):
             if source.exists():
                 shutil.copy2(source, self.root / "Scripts" / name)
         (self.root / "tools/device_agent").mkdir(parents=True)
-        (self.root / "tools/device_agent/version.properties").write_text("VERSION_CODE=10\n")
+        (self.root / "tools/device_agent/version.properties").write_text("VERSION_CODE=11\nVERSION_NAME=1.9\n")
         (self.root / "Scripts/release-cert-sha256.txt").write_text("a" * 64 + "\n")
         self.runtime = self.root / "Resources/release_runtime"
         self.runtime.mkdir(parents=True)
         (self.runtime / "GProCopilotAgent.apk").write_bytes(b"controlled APK input")
-        (self.runtime / "agent_version.txt").write_text("10\n")
+        (self.runtime / "agent_version.txt").write_text("11\n")
         self.fake_build = self.root / "tools/device_agent/build.sh"
         self.fake_build.write_text('''#!/bin/bash
 set -euo pipefail
@@ -72,7 +72,7 @@ printf '%s\\n' "$GPRO_RELEASE_KEY_ALIAS" > "$out/build-alias.txt"
         for tool in tools.iterdir():
             tool.chmod(0o755)
         self.env = dict(os.environ, ANDROID_HOME=str(self.sdk), ANDROID_SDK_ROOT=str(self.sdk),
-                        BADGING="package: name='com.silencelee.agent' versionCode='10' versionName='1.8'",
+                        BADGING="package: name='com.silencelee.agent' versionCode='11' versionName='1.9'",
                         CERT="a" * 64, DN="CN=GProCopilot Agent")
 
     def run_validation(self, mode="release"):
@@ -92,7 +92,7 @@ printf '%s\\n' "$GPRO_RELEASE_KEY_ALIAS" > "$out/build-alias.txt"
         self.assertNotEqual(self.run_validation().returncode, 0)
 
     def test_rejects_debug_package_in_release(self):
-        self.env["BADGING"] = "package: name='com.silencelee.agent.debug' versionCode='10'"
+        self.env["BADGING"] = "package: name='com.silencelee.agent.debug' versionCode='11'"
         self.assertNotEqual(self.run_validation().returncode, 0)
 
     def test_rejects_wrong_version(self):
@@ -100,8 +100,9 @@ printf '%s\\n' "$GPRO_RELEASE_KEY_ALIAS" > "$out/build-alias.txt"
         self.assertNotEqual(self.run_validation().returncode, 0)
 
     def test_rejects_version_pair_older_than_source(self):
-        self.env["BADGING"] = "package: name='com.silencelee.agent' versionCode='8'"
-        (self.runtime / "agent_version.txt").write_text("8\n")
+        # APK 与 sidecar 同为旧版 10 也不能通过 v11 源码的一致性校验。
+        self.env["BADGING"] = "package: name='com.silencelee.agent' versionCode='10' versionName='1.8'"
+        (self.runtime / "agent_version.txt").write_text("10\n")
         self.assertNotEqual(self.run_validation().returncode, 0)
 
     def test_rejects_wrong_certificate(self):
@@ -145,11 +146,11 @@ printf '%s\\n' "$GPRO_RELEASE_KEY_ALIAS" > "$out/build-alias.txt"
         debug = self.root / ".build/agent-runtime/debug"
         debug.mkdir(parents=True)
         (debug / "GProCopilotAgent.apk").write_bytes(b"debug fixture")
-        (debug / "agent_version.txt").write_text("10\n")
+        (debug / "agent_version.txt").write_text("11\n")
         for config, expected in (("Release", b"controlled APK input"), ("Debug", b"debug fixture")):
             env = dict(self.env)
             if config == "Debug":
-                env["BADGING"] = "package: name='com.silencelee.agent.debug' versionCode='10'"
+                env["BADGING"] = "package: name='com.silencelee.agent.debug' versionCode='11'"
             dest = self.root / "bundles" / config / "runtime"
             result = subprocess.run(["bash", str(self.root / "Scripts/embed_runtime.sh"), config, str(dest)],
                                     env=env, capture_output=True, text=True)
@@ -167,7 +168,7 @@ printf '%s\\n' "$GPRO_RELEASE_KEY_ALIAS" > "$out/build-alias.txt"
 
     def test_debug_accepts_its_own_identity_not_release(self):
         self.assertNotEqual(self.run_validation("debug").returncode, 0)
-        self.env["BADGING"] = "package: name='com.silencelee.agent.debug' versionCode='10'"
+        self.env["BADGING"] = "package: name='com.silencelee.agent.debug' versionCode='11'"
         self.env["DN"] = "CN=Android Debug"
         self.assertEqual(self.run_validation("debug").returncode, 0)
 
@@ -193,7 +194,7 @@ printf '%s\\n' "$GPRO_RELEASE_KEY_ALIAS" > "$out/build-alias.txt"
         self.assertEqual(result.stdout.strip(), str(self.root / "ci-runtime"))
         self.assertEqual((self.root / "ci-runtime/GProCopilotAgent.apk").read_bytes(),
                          b"controlled APK input")
-        self.assertEqual((self.root / "ci-runtime/agent_version.txt").read_text().strip(), "10")
+        self.assertEqual((self.root / "ci-runtime/agent_version.txt").read_text().strip(), "11")
         self.assertFalse((self.root / "signing").exists())
         self.assertNotIn("fixture-password", result.stdout + result.stderr)
         self.assertEqual((self.root / "ci-runtime/build-alias.txt").read_text().strip(),

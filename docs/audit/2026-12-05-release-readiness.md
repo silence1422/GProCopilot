@@ -1,6 +1,19 @@
 # 发布基线审查报告
 
-日期：2026-12-05。起点：`2516e83bf5f80ab5ce6c26a2fe990fbe5a68ed6d`。当前为**正式 APK 交付前的阶段报告**，不是已完成发布认证。
+日期：2026-12-05。起点：`2516e83bf5f80ab5ce6c26a2fe990fbe5a68ed6d`。本文保留发布收尾的历史审查记录；本轮 Agent v1.9 / App v1.0.1 的当前验证状态见下节。
+
+## Agent v1.9 双栈修复补充（v1.0.1 本地发布验证）
+
+- 本轮以本地最新 `6497d23` 为基线，不回退 DMG 布局；维护者已授权将修复以单个后续提交 fast-forward 合并 main 并推送 `v1.0.1` 注释标签，不改写已发布的 v1.0.0 历史。
+- 真机诊断发现：Java 的 IPv4 回环 socket 在 Linux 内核可能记于 `tcp6` 的 IPv4-mapped IPv6 行，旧版按 Java 地址族二选一查表会返回 `uid=-1`，使合法 Agent 的声音/JNI 请求被拒。
+- 修复：`MtkDaemon` 先拒绝非回环连接，`ProcNetTcp` 联合两表，保持当前 socket 的地址、反向端口对、`ESTABLISHED` 与预期 UID 的精确校验。不同 UID 歧义、非法 UID 或查表异常均拒绝；同 UID 的重复记录不构成身份歧义。预期 UID 保留原有 long 类型，不做截断转换。
+- TDD：核心映射用例在修复前为 `15 passed, 1 failed`；修复后 ProcNetTcp 57 项通过，设备端 Java 合计 481 项断言通过。Debug APK 构建/校验为 `com.silencelee.agent.debug`、11 / 1.9；脚本夹具 26 项通过；工程生成与 Swift 293 项全量测试通过。日志有 Java/Android 工具弃用/native-access 提示和 macOS linkd 系统诊断，不宣称所有输出零警告。
+- 源码、正式兜底 APK 及版本文件均已对齐 **versionCode 11 / versionName 1.9**。维护者离线交付的正式 APK SHA-256 为 `887ebc73a6cff19f863f5ef4a73157c7bebdf871768eaea346545e1452040636`，通过正式包名、版本、签名及既有公开证书指纹校验。
+- 完整 `./Scripts/ci_build.sh` 复验通过：Clean Debug / Release 双配置构建成功、Swift 293 项、Java 481 项断言、脚本 26 项全部通过；本机明确禁用正式签名环境，使用预签名兜底 APK。独立合并前审查未发现需要处理的 UID 修复问题。
+- 未访问正式签名材料，未安装新版 Agent、未改显示器设置；构建与单元测试不能代替升级后的真机声音/JNI 回读验收。
+- App 默认版本、README 打包示例及 Release 说明已同步为 1.0.1，发布流程沿用受保护的 release Environment 与现有签名配置。
+
+> 下文为此前发布收尾的历史记录，其中 10 / 1.8 是当时的版本与产物证据；本轮当前版本与停止边界以上节为准，不把旧 APK 交付事实改写成新版已交付。
 
 ## 范围与边界
 
