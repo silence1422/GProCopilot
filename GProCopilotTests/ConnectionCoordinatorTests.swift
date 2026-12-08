@@ -658,6 +658,50 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(coord.isConnected)
     }
 
+    func testNetworkRestoreFailureContinuesBackoffReconnect() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        await session.setConnectError(MonitorSessionError.connectionFailed("still offline"))
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            networkReconnectDebounce: .zero,
+            reconnectBackoff: [.milliseconds(10), .milliseconds(20)])
+
+        await coord.start()
+        coord.handleNetworkPathUpdate(isSatisfied: true)
+
+        // 网络恢复触发首次尝试失败后，应继续走 10ms/20ms 退避，而不是停在一次。
+        let retried = await waitUntil { (await session.connectCalls.count) == 3 }
+        XCTAssertTrue(retried, "网络触发的恢复失败后应继续退避重连")
+        try? await Task.sleep(for: .milliseconds(80))
+        let calls = await session.connectCalls
+        XCTAssertEqual(calls.count, 3)
+        XCTAssertFalse(coord.isConnected)
+    }
+
+    func testUninstallFailureSchedulesReconnectAfterAgentRestart() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            uninstallHandler: { _, _ in .failure(MonitorConnectionError("adb offline")) },
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            reconnectBackoff: [.milliseconds(10)])
+
+        await coord.start()
+        await coord.uninstallAgent()
+        XCTAssertEqual(coord.agentUninstallState, .failed("adb offline"))
+
+        // Agent 可能被 force-stop；卸载失败后应尝试恢复连接。
+        let reconnected = await waitUntil { (await session.connectCalls.count) == 1 }
+        XCTAssertTrue(reconnected, "卸载失败后应安排一次连接恢复")
+    }
+
     // MARK: - 自动设备匹配
 
     func testAutoMatchKeywordsAndInclusionRules() {

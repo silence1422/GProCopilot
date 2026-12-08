@@ -154,8 +154,10 @@ final class AdbProvisionerTests: XCTestCase {
     }
 
     func testUninstallAgentReportsFailureWhenAdbRejects() {
+        var commands: [String] = []
         let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
             let joined = args.joined(separator: " ")
+            commands.append(joined)
             if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
             if joined.contains("getprop ro.product.model") { return .init(output: "MiTV-MFFU1\n", exitCode: 0) }
             if joined.contains("uninstall") {
@@ -167,5 +169,21 @@ final class AdbProvisionerTests: XCTestCase {
         if case .success = provisioner.uninstallAgent(host: "192.0.2.42") {
             XCTFail("ADB 卸载失败时应返回失败结果")
         }
+        XCTAssertTrue(commands.contains { $0.contains("am start-foreground-service") },
+                      "卸载失败后应重启 Agent，避免设备端进程停留在 force-stop 状态")
+    }
+
+    func testUninstallAgentTreatsAlreadyRemovedPackageAsSuccess() throws {
+        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+            let joined = args.joined(separator: " ")
+            if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+            if joined.contains("getprop ro.product.model") { return .init(output: "MiTV-MFFU1\n", exitCode: 0) }
+            if joined.contains("uninstall") {
+                return .init(output: "Failure [not installed for 0]\n", exitCode: 1)
+            }
+            return .init(output: "", exitCode: 0)
+        }
+
+        try provisioner.uninstallAgent(host: "192.0.2.42").get()
     }
 }

@@ -53,11 +53,13 @@ final class ConnectionCoordinator: ObservableObject {
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "com.silencelee.gprocopilot.networkpath")
     private var isMonitoringNetwork = false
+    private var hasReceivedInitialPath = false
     private var sessionTask: Task<Void, Never>?
     private var screenObserver: NSObjectProtocol?
-    private var networkReconnectTask: Task<Void, Never>?
+    /// 自动/网络恢复共用同一个待执行任务与退避计数，避免两条路径互相打断。
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt = 0
+    private var isAttemptingAutomaticReconnect = false
     private var workflowGeneration: UInt64 = 0
     /// 最近一次 EDID 读取结果。媒体键每次按下都要匹配设备，不能每次都枚举 IOKit。
     private var lastEDIDResult: MonitorEDIDReadResult = .unavailable
@@ -108,7 +110,6 @@ final class ConnectionCoordinator: ObservableObject {
 
     deinit {
         sessionTask?.cancel()
-        networkReconnectTask?.cancel()
         reconnectTask?.cancel()
         if isMonitoringNetwork {
             pathMonitor.cancel()
@@ -152,10 +153,17 @@ final class ConnectionCoordinator: ObservableObject {
     private func startNetworkMonitorIfNeeded() {
         guard networkMonitorEnabled, !isMonitoringNetwork else { return }
         isMonitoringNetwork = true
+        hasReceivedInitialPath = false
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
             Task { @MainActor [weak self] in
-                self?.handleNetworkPathUpdate(isSatisfied: satisfied)
+                guard let self else { return }
+                // 启动时的首个回调只是当前基线；启动恢复已由 AppState 发起。
+                guard self.hasReceivedInitialPath else {
+                    self.hasReceivedInitialPath = true
+                    return
+                }
+                self.handleNetworkPathUpdate(isSatisfied: satisfied)
             }
         }
         pathMonitor.start(queue: pathQueue)
@@ -164,27 +172,19 @@ final class ConnectionCoordinator: ObservableObject {
     /// 网络路径变化的内部入口（测试可直接调用）。
     func handleNetworkPathUpdate(isSatisfied: Bool) {
         guard isSatisfied else {
-            networkReconnectTask?.cancel()
-            networkReconnectTask = nil
             reconnectTask?.cancel()
             reconnectTask = nil
             return
         }
-        // 网络恢复视为新一轮连接机会，重置退避计数。
-        reconnectAttempt = 0
-        guard savedMonitor != nil, !isConnected, !isSetupInProgress else { return }
+        guard savedMonitor != nil,
+              !isConnected,
+              !isSetupInProgress,
+              !isAttemptingAutomaticReconnect else { return }
 
-        networkReconnectTask?.cancel()
-        let delay = networkReconnectDebounce
-        networkReconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: delay)
-            guard !Task.isCancelled, let self else { return }
-            guard self.savedMonitor != nil,
-                  !self.isConnected,
-                  !self.isSetupInProgress else { return }
-            self.onLog?(.info, "网络已恢复，自动重连已保存的显示器")
-            await self.restoreSavedMonitor()
-        }
+        // 网络变化是新的连接机会：重新开始退避链，并防抖恢复一次。
+        reconnectAttempt = 0
+        scheduleReconnect(delay: networkReconnectDebounce,
+                          logMessage: "网络已恢复，自动重连已保存的显示器")
     }
 
     var isConnected: Bool { sessionState.isConnected }
@@ -430,8 +430,7 @@ final class ConnectionCoordinator: ObservableObject {
     func forgetSavedMonitor() async {
         workflowGeneration &+= 1
         cancelAutomaticReconnect()
-        networkReconnectTask?.cancel()
-        networkReconnectTask = nil
+        agentUninstallState = .idle
         let previous = savedMonitor
         await session.disconnect()
         sessionState = .disconnected
@@ -461,8 +460,6 @@ final class ConnectionCoordinator: ObservableObject {
         workflowGeneration &+= 1
         let gen = workflowGeneration
         cancelAutomaticReconnect()
-        networkReconnectTask?.cancel()
-        networkReconnectTask = nil
         isSetupInProgress = true
         setupError = nil
         setupMessage = "正在卸载显示器端 Agent..."
@@ -474,7 +471,11 @@ final class ConnectionCoordinator: ObservableObject {
             handler(saved.host, package)
         }.value
 
-        guard workflowGeneration == gen else { return }
+        guard workflowGeneration == gen else {
+            // 已被其他工作流接管：由接管方负责清理进行中状态。
+            if agentUninstallState == .running { agentUninstallState = .idle }
+            return
+        }
         isSetupInProgress = false
         setupMessage = nil
 
@@ -486,6 +487,8 @@ final class ConnectionCoordinator: ObservableObject {
         case .failure(let error):
             agentUninstallState = .failed(error.localizedDescription)
             onLog?(.error, "卸载显示器端 Agent 失败：\(error.localizedDescription)")
+            // 卸载前的 force-stop 可能已打断会话；尝试恢复已有连接。
+            scheduleAutomaticReconnect()
         }
     }
 
@@ -498,7 +501,12 @@ final class ConnectionCoordinator: ObservableObject {
         }
         let delay = reconnectBackoff[reconnectAttempt]
         reconnectAttempt += 1
-        let attempt = reconnectAttempt
+        scheduleReconnect(delay: delay,
+                          logMessage: "显示器异常断开，正在第 \(reconnectAttempt) 次自动重连")
+    }
+
+    /// 网路恢复与异常断开共用同一条重连管道：新调度总是替换旧任务。
+    private func scheduleReconnect(delay: Duration, logMessage: String) {
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
@@ -506,8 +514,10 @@ final class ConnectionCoordinator: ObservableObject {
             guard self.savedMonitor != nil,
                   !self.isConnected,
                   !self.isSetupInProgress else { return }
-            self.onLog?(.info, "显示器异常断开，正在第 \(attempt) 次自动重连")
+            self.isAttemptingAutomaticReconnect = true
+            self.onLog?(.info, logMessage)
             await self.restoreSavedMonitor()
+            self.isAttemptingAutomaticReconnect = false
         }
     }
 
@@ -515,6 +525,7 @@ final class ConnectionCoordinator: ObservableObject {
         reconnectTask?.cancel()
         reconnectTask = nil
         reconnectAttempt = 0
+        isAttemptingAutomaticReconnect = false
     }
 
     // MARK: - EDID 档案与挂载检测
@@ -557,8 +568,10 @@ final class ConnectionCoordinator: ObservableObject {
             refreshActiveMonitorProfileIfPossible()
         } else if case .failed = state,
                   savedMonitor != nil,
-                  wasConnected || reconnectAttempt > 0 {
-            // 已建立的会话异常断开（或退避重连再次失败）时继续按上限重试。
+                  isAttemptingAutomaticReconnect
+                    || (!isSetupInProgress && (wasConnected || reconnectAttempt > 0)) {
+            // 已建立的会话异常断开（或退避重连再次失败）时继续按上限重试；
+            // 用户手动配置/卸载期间产生的失败不自动重连。
             scheduleAutomaticReconnect()
         }
         rebuildActiveMonitorProfileCache()

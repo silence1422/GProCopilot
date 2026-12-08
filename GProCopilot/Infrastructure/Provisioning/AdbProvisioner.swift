@@ -312,8 +312,13 @@ final class AdbProvisioner {
             _ = run(["-s", target, "shell", "am force-stop \(package)"], timeout: 10)
             let uninstall = run(["-s", target, "uninstall", package], timeout: 30)
             let output = uninstall.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard uninstall.exitCode == 0,
-                  output.lowercased().contains("success") else {
+            let lower = output.lowercased()
+            // 应用已被其他方式移除时目标已达成，继续清理本机凭据。
+            let alreadyRemoved = lower.contains("not installed") || lower.contains("unknown package")
+            guard alreadyRemoved || (uninstall.exitCode == 0 && lower.contains("success")) else {
+                // force-stop 会把包留在 Android stopped 状态；卸载失败时尽量重启，
+                // 否则用户只能重新走完整的 ADB 配置流程才能恢复连接。
+                _ = startAgentForegroundService(package: package, target: target)
                 return .failure(MonitorConnectionError(
                     output.isEmpty ? "卸载显示器端 Agent 失败" : "卸载显示器端 Agent 失败：\(output.prefix(200))"))
             }

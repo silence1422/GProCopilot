@@ -560,14 +560,13 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertEqual(operations, ["HIDL", "atmosphere_light_switcher_pm2=0", "HIDL", "atmosphere_light_switcher_pm2=2"])
     }
 
-    func testLightWritesSucceedWithoutLocalAttachment() async throws {
+    func testLightWritesSucceedWhenConnected() async throws {
         let session = FakeSession()
         await session.setConnected()
-        // 纯网络控制：线缆是否挂载到本机不再限制写入。
         let pipeline = ControlPipeline(session: session)
         try await pipeline.setLightMode(0)
         let calls = await session.lightCalls
-        XCTAssertFalse(calls.isEmpty, "已连接时即使未挂载到本机也应允许网络写入")
+        XCTAssertFalse(calls.isEmpty, "已连接时应允许氛围灯写入")
     }
 
     func testUnifiedWriteGateRejectsOnlyDisconnected() async {
@@ -740,7 +739,7 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertEqual(finalValue, 85)
     }
 
-    func testNetworkWritesDoNotDependOnLocalAttachment() async throws {
+    func testSequentialBacklightWritesUpdateSnapshot() async throws {
         let session = FakeSession()
         await session.setConnected()
         let pipeline = ControlPipeline(session: session)
@@ -749,10 +748,9 @@ final class ControlPipelineTests: XCTestCase {
         let written = await pipeline.snapshot.backlight
         XCTAssertEqual(written, 72)
 
-        // 线缆挂载状态不再参与写闸门：连续网络写入始终可用。
         try await pipeline.setBacklight(50, debounceMs: 0)
-        let afterDetach = await pipeline.snapshot.backlight
-        XCTAssertEqual(afterDetach, 50, "未挂载到本机时仍应允许网络控制")
+        let updated = await pipeline.snapshot.backlight
+        XCTAssertEqual(updated, 50)
     }
 
     @MainActor
@@ -772,7 +770,7 @@ final class ControlPipelineTests: XCTestCase {
         }
         await waitFor { state.isConnected && state.monitorControlAllowed }
         // 等待 AppState 的快照订阅完成首帧同步，避免初始空快照覆盖紧接着的乐观写入。
-        try? await Task.sleep(nanoseconds: 80_000_000)
+        await waitFor { state.hasReceivedInitialSnapshot }
         state.lightModeBinding.wrappedValue = 0
         XCTAssertEqual(state.snapshot.lightMode, 0)
         await waitFor { await session.settingSetCalls.contains { $0.0 == "atmosphere_light_switcher_pm2" && $0.1 == "0" } }

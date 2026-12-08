@@ -94,7 +94,8 @@ struct DisplayView: View {
                         }
                     } label: {
                         Text(currentModeLabel)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     .frame(width: AppControlWidth.selector, alignment: .trailing)
                     .disabled(!state.monitorControlAllowed)

@@ -43,6 +43,8 @@ final class InputAndRulesCoordinator: ObservableObject {
     private var lastNonOffLightMode = 0
     var snapshotProvider: (@MainActor () -> MonitorSnapshot)?
     var canControlProvider: (@MainActor () -> Bool)?
+    /// 目标显示器是否通过线缆挂载到本机；媒体键只在挂载时接管，避免误控其他外接屏。
+    var isTargetAttachedProvider: (@MainActor () -> Bool)?
     var isBrightnessSyncActiveProvider: (@MainActor () -> Bool)?
     var memoriesSuspendedProvider: (@MainActor () -> Bool)?
     var onUserBacklightAdjusted: ((Int) -> Void)?
@@ -206,6 +208,7 @@ final class InputAndRulesCoordinator: ObservableObject {
         MediaKeyInterception.shouldHandle(
             kind: kind,
             canControl: canControlProvider?() ?? false,
+            targetAttached: isTargetAttachedProvider?() ?? true,
             brightnessKeysEnabled: mediaBrightnessKeysEnabled,
             volumeKeysEnabled: mediaVolumeKeysEnabled,
             brightnessSyncActive: isBrightnessSyncActiveProvider?() ?? false,

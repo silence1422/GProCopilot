@@ -25,6 +25,8 @@ final class AppState: ObservableObject {
     // MARK: - 响应式状态
 
     @Published private(set) var snapshot: MonitorSnapshot = .empty
+    /// 首个管线快照是否已应用；UI 测试据此等待订阅就绪，避免与乐观写入竞态。
+    private(set) var hasReceivedInitialSnapshot = false
     @Published private(set) var loadingPages: Set<String> = []
     private(set) var activeNativePage: NativePage = .overview
     @Published var requestedNativePage: NativePage?
@@ -199,6 +201,9 @@ final class AppState: ObservableObject {
         inputRules.canControlProvider = { [weak self] in
             guard let self else { return false }
             return self.isConnected
+        }
+        inputRules.isTargetAttachedProvider = { [weak self] in
+            self?.isMonitorAttachedToMac ?? false
         }
         inputRules.isBrightnessSyncActiveProvider = { [weak self] in
             self?.brightness.isActive ?? false
@@ -418,6 +423,7 @@ final class AppState: ObservableObject {
                 for await snap in snapStream {
                     guard let self else { break }
                     self.snapshot = snap
+                    self.hasReceivedInitialSnapshot = true
                     self.inputRules.observeConfirmedLightMode(await self.pipeline.confirmedLightMode)
                 }
             }
