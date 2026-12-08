@@ -2,9 +2,9 @@ import SwiftUI
 
 /// 统一下拉选项控件：原生 SwiftUI `Picker` + `.menu` 样式。
 ///
-/// 原生 `Picker` 的按钮宽度由选项内容决定。这里给选项标签一个统一的最小
-/// 宽度（而不是固定宽度），短选项保持一致的控件外观，长选项（如
-/// “自带扬声器”“视频画质优先”）按内容自然撑开，避免被截断成“自带…”。
+/// 原生 `Picker` 的按钮宽度由选项内容决定。这里给控件与选项标签都设置固定
+/// 宽度，避免 1 个字选项缩窄、6 个字选项（如“视频画质优先”）撑开导致整列
+/// 控件宽度参差。
 struct ControlPicker: View {
     let title: String
     var subtitle: String? = nil
@@ -34,15 +34,13 @@ struct ControlPicker: View {
                 ForEach(effectiveOptions, id: \.value) { option in
                     Text(option.label)
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .frame(minWidth: optionLabelWidth, alignment: .leading)
+                        .frame(width: optionLabelWidth, alignment: .leading)
                         .tag(option.value)
                 }
             }
             .pickerStyle(.menu)
             .labelsHidden()
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(minWidth: width, alignment: .trailing)
+            .frame(width: width, alignment: .trailing)
             .disabled(!isEnabled)
             .accessibilityLabel(title)
             .accessibilityValue(displayLabel)

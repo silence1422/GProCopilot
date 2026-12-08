@@ -102,11 +102,7 @@ final class AppState: ObservableObject {
             DisplayHDRProbe.targetExternalDisplayID(keywords: conn.autoMatchKeywords)
         }
 
-        let pipe = ControlPipeline(
-            session: activeSession,
-            isMonitorAttached: {
-                await MainActor.run { isMonitorAttached?() ?? conn.isMonitorAttachedToMac }
-            })
+        let pipe = ControlPipeline(session: activeSession)
         self.pipeline = pipe
 
         let bright = BrightnessSyncCoordinator(
@@ -202,7 +198,7 @@ final class AppState: ObservableObject {
         inputRules.snapshotProvider = { [weak self] in self?.snapshot ?? .empty }
         inputRules.canControlProvider = { [weak self] in
             guard let self else { return false }
-            return self.isConnected && self.monitorControlAllowed
+            return self.isConnected
         }
         inputRules.isBrightnessSyncActiveProvider = { [weak self] in
             self?.brightness.isActive ?? false
@@ -341,7 +337,7 @@ final class AppState: ObservableObject {
               restoredConnectionGeneration != generation else { return }
         restoredConnectionGeneration = generation
 
-        guard restoreOnConnect, isConnected, isMonitorAttachedToMac,
+        guard restoreOnConnect, isConnected,
               let deviceId = currentDeviceId,
               let saved = deviceStateStore.load(deviceId: deviceId),
               !saved.isEmpty else { return }
@@ -363,7 +359,6 @@ final class AppState: ObservableObject {
         let plan = ConnectionRestorePlan.resolve(
             restoreOnConnect: restoreOnConnect,
             isConnected: isConnected,
-            isMonitorAttached: isMonitorAttachedToMac,
             saved: saved,
             current: currentState,
             brightnessSyncActive: brightness.isActive,
@@ -397,8 +392,9 @@ final class AppState: ObservableObject {
                 self?.connection.autoMatchKeywords.first ?? MonitorModelRegistry.edidProductName
             },
             canControlProvider: { [weak self] in
+                // 内建屏亮度跟随只在线缆挂载到本机时生效；纯网络控制不参与跟随。
                 guard let self else { return false }
-                return self.isConnected && self.monitorControlAllowed
+                return self.isConnected && self.isMonitorAttachedToMac
             },
             isPresetBusyProvider: { [weak self] in
                 guard let self else { return true }
@@ -493,12 +489,15 @@ final class AppState: ObservableObject {
     var isMonitorAttachedToMac: Bool {
         attachmentOverride?() ?? connection.isMonitorAttachedToMac
     }
-    var monitorControlAllowed: Bool { isConnected && isMonitorAttachedToMac }
+    var monitorControlAllowed: Bool { isConnected }
     var activeMonitorModel: MonitorModel? {
         connection.activeMonitorModel.isIdentified ? connection.activeMonitorModel : nil
     }
     var monitorEDIDIdentifier: String? { connection.monitorEDIDIdentifier }
-    var displayName: String { connection.activeMonitorModel.displayName }
+    var displayName: String {
+        let model = connection.activeMonitorModel
+        return model.isIdentified ? model.displayName : "GPro Copilot"
+    }
     var monitorModelSubtitle: String { connection.activeMonitorModel.subtitle ?? "Monitor" }
 
     func discoverMonitors() {
@@ -515,6 +514,12 @@ final class AppState: ObservableObject {
 
     func forgetSavedMonitor() {
         Task { await connection.forgetSavedMonitor() }
+    }
+
+    var agentUninstallState: AgentUninstallState { connection.agentUninstallState }
+
+    func uninstallAgent() {
+        Task { await connection.uninstallAgent() }
     }
 
     // MARK: - 快照派生状态

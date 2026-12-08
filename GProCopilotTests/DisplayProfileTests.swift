@@ -64,6 +64,7 @@ final class DisplayProfileTests: XCTestCase {
         func subscribe() async -> AsyncStream<MonitorSessionEvent> { AsyncStream { _ in } }
         func connect(to endpoint: AgentEndpoint, credentials: AgentCredentials) async throws -> MonitorCapabilities { .full }
         func disconnect() async {}
+        func setState(_ newState: MonitorSessionState) { state = newState }
         func ping() async throws -> TimeInterval { 0.01 }
         func fetchState() async throws -> MonitorDeviceState { MonitorDeviceState(volume: 50, muted: false, backlight: 65) }
         func setVolume(_ value: Int, unmute: Bool) async throws -> MonitorDeviceState { MonitorDeviceState(volume: value, muted: false, backlight: nil) }
@@ -227,9 +228,7 @@ final class DisplayProfileTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let session = FakeProfileSession(source: 23)
-        final class AttachedBox: @unchecked Sendable { var value = true }
-        let attached = AttachedBox()
-        let pipeline = ControlPipeline(session: session, isMonitorAttached: { attached.value })
+        let pipeline = ControlPipeline(session: session)
         let coordinator = ProfileCoordinator(
             pipeline: pipeline,
             defaults: defaults,
@@ -248,8 +247,8 @@ final class DisplayProfileTests: XCTestCase {
         // 应用完成后，智能记忆规则不得被永久锁死
         XCTAssertFalse(coordinator.memoriesSuspendedByProfile)
 
-        // 未挂载时执行定时任务检查必须静默跳过，不产生错误
-        attached.value = false
+        // 连接断开时执行定时任务检查必须静默跳过，不产生错误
+        await session.setState(.disconnected)
         coordinator.saveScheduleRule(ProfileScheduleRule(
             profileID: id,
             window: ProfileScheduleWindow(startMinute: 0, endMinute: 1439)
@@ -307,7 +306,7 @@ final class DisplayProfileTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let session = FakeProfileSession(source: 23)
-        let pipeline = ControlPipeline(session: session, isMonitorAttached: { true })
+        let pipeline = ControlPipeline(session: session)
         let coordinator = ProfileCoordinator(
             pipeline: pipeline,
             defaults: defaults,
@@ -348,7 +347,7 @@ final class DisplayProfileTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let session = FakeProfileSession(source: 23)
-        let pipeline = ControlPipeline(session: session, isMonitorAttached: { true })
+        let pipeline = ControlPipeline(session: session)
         let coordinator = ProfileCoordinator(
             pipeline: pipeline,
             defaults: defaults,

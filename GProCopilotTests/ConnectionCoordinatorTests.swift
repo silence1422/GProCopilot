@@ -59,6 +59,12 @@ final class ConnectionCoordinatorTests: XCTestCase {
             for c in continuations.values { c.yield(.stateChanged(state)) }
         }
 
+        /// 模拟已建立会话被网络/设备异常打断。
+        func simulateFailure(_ message: String) {
+            state = .failed(message)
+            for c in continuations.values { c.yield(.stateChanged(state)) }
+        }
+
         func ping() async throws -> TimeInterval { 0.005 }
         func fetchState() async throws -> MonitorDeviceState { MonitorDeviceState() }
         func setVolume(_ value: Int, unmute: Bool) async throws -> MonitorDeviceState { MonitorDeviceState() }
@@ -489,6 +495,167 @@ final class ConnectionCoordinatorTests: XCTestCase {
         await coord.restoreSavedMonitor()
         XCTAssertTrue(coord.isConnected)
         XCTAssertTrue(coord.candidates.isEmpty, "重新连接成功后应清空候选列表回到已连接状态")
+    }
+
+    // MARK: - Agent 卸载
+
+    private func makeSavedSetup() throws -> (SavedMonitor, AgentCredentials, UserDefaults, InMemoryCredentialsStore, StubSession) {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let credentials = try makeCredentials(deviceByte: 0x61)
+        try credsStore.save(credentials)
+        let saved = SavedMonitor(
+            host: "192.0.2.20",
+            port: 39876,
+            deviceId: credentials.deviceId,
+            model: "MiTV-GPro",
+            adbSerial: "SN-20",
+            packageName: AgentIdentity.package)
+        MonitorConnectionPreferences.save(saved, to: defaults)
+        return (saved, credentials, defaults, credsStore, session)
+    }
+
+    func testUninstallAgentClearsSavedMonitorAndCredentialsOnSuccess() async throws {
+        let (_, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        let calls = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            uninstallHandler: { host, package in
+                calls.append("\(host)|\(package)")
+                return .success(())
+            },
+            edidReader: { .unavailable })
+
+        await coord.start()
+        await coord.uninstallAgent()
+
+        XCTAssertEqual(calls.values, ["192.0.2.20|\(AgentIdentity.package)"])
+        XCTAssertNil(coord.savedMonitor)
+        XCTAssertNil(MonitorConnectionPreferences.load(from: defaults))
+        XCTAssertEqual(credsStore.deletedDeviceIds, [credentials.deviceId])
+        XCTAssertEqual(coord.agentUninstallState, .succeeded)
+        XCTAssertFalse(coord.isSetupInProgress)
+    }
+
+    func testUninstallAgentFailureKeepsSavedMonitorAndCredentials() async throws {
+        let (_, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            uninstallHandler: { _, _ in .failure(MonitorConnectionError("adb offline")) },
+            edidReader: { .unavailable })
+
+        await coord.start()
+        await coord.uninstallAgent()
+
+        XCTAssertEqual(coord.agentUninstallState, .failed("adb offline"))
+        XCTAssertNotNil(coord.savedMonitor)
+        XCTAssertTrue(credsStore.deletedDeviceIds.isEmpty)
+        XCTAssertEqual(try credsStore.load(deviceId: credentials.deviceId), credentials)
+    }
+
+    // MARK: - 网络变化与自动重连
+
+    private func waitUntil(_ condition: @escaping () async -> Bool,
+                           timeout: TimeInterval = 2) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if await condition() { return true }
+            await Task.yield()
+        }
+        return await condition()
+    }
+
+    func testNetworkSatisfiedTriggersSavedMonitorRestore() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            networkReconnectDebounce: .zero)
+
+        await coord.start()
+        XCTAssertFalse(coord.isConnected)
+
+        coord.handleNetworkPathUpdate(isSatisfied: true)
+
+        let connected = await waitUntil { coord.isConnected }
+        XCTAssertTrue(connected)
+        let calls = await session.connectCalls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.0.canonicalHost, "192.0.2.20")
+    }
+
+    func testNetworkSatisfiedWithoutSavedMonitorDoesNotConnect() async {
+        let session = StubSession()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: InMemoryCredentialsStore(),
+            defaults: makeDefaults(),
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            networkReconnectDebounce: .zero)
+
+        await coord.start()
+        coord.handleNetworkPathUpdate(isSatisfied: true)
+        try? await Task.sleep(for: .milliseconds(50))
+
+        let calls = await session.connectCalls
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertFalse(coord.isConnected)
+    }
+
+    func testUnexpectedDisconnectSchedulesBackoffReconnect() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            reconnectBackoff: [.milliseconds(10)])
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+
+        await session.simulateFailure("网络中断")
+
+        let reconnected = await waitUntil { (await session.connectCalls.count) == 2 }
+        XCTAssertTrue(reconnected, "异常断开后应自动退避重连一次")
+        XCTAssertTrue(coord.isConnected)
+    }
+
+    func testBackoffReconnectStopsAfterConfiguredAttempts() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            reconnectBackoff: [.milliseconds(10)])
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+
+        await session.setConnectError(MonitorSessionError.connectionFailed("still offline"))
+        await session.simulateFailure("网络中断")
+
+        // 首次自动重连会失败；达到上限后不再继续尝试。
+        let retried = await waitUntil { (await session.connectCalls.count) == 2 }
+        XCTAssertTrue(retried)
+        try? await Task.sleep(for: .milliseconds(100))
+        let calls = await session.connectCalls
+        XCTAssertEqual(calls.count, 2, "退避重连次数达到上限后不应继续连接")
+        XCTAssertFalse(coord.isConnected)
     }
 
     // MARK: - 自动设备匹配

@@ -70,7 +70,10 @@ final class StatusBarController: NSObject {
         let root = AppMenuBarPanel { [weak self] in self?.openMainWindow() }
             .environmentObject(state)
             .fixedSize(horizontal: false, vertical: true)
-            .background(AppMaterials.floating, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background {
+                PanelVisualEffectBackground()
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
             .overlay {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(AppColors.cardStroke, lineWidth: 1)
@@ -199,5 +202,27 @@ private final class StatusBarPanel: NSPanel {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         setAccessibilityLabel("GPro Copilot 控制面板")
+    }
+}
+
+/// 非激活 `NSPanel` 上的毛玻璃背景。
+///
+/// SwiftUI 的 `Material` 会跟随窗口激活状态退化；`nonactivatingPanel` 从不成为
+/// 主窗口，浅色模式下底色会发灰。这里显式使用 `.active` 状态的
+/// `NSVisualEffectView`，让面板在未激活时也保持正常的 popover 毛玻璃。
+private struct PanelVisualEffectBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .popover
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.isEmphasized = false
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = .popover
+        nsView.blendingMode = .behindWindow
+        nsView.state = .active
     }
 }

@@ -141,7 +141,6 @@ enum SoundDapKind: Int, CaseIterable, Sendable {
 /// 统一控制管线的拒绝/失败原因。
 enum ControlError: Error, LocalizedError, Equatable {
     case notConnected
-    case monitorNotAttached
     case presetExclusive
     case unknownInputSource
     case writeFailed(String)
@@ -149,7 +148,6 @@ enum ControlError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .notConnected: return "显示器未连接"
-        case .monitorNotAttached: return "显示器未连接到这台 Mac，已跳过写入"
         case .presetExclusive: return "预设切换进行中"
         case .unknownInputSource: return "无法确定当前输入源"
         case .writeFailed(let msg): return msg
@@ -170,7 +168,6 @@ enum PipelineEvent: Equatable, Sendable {
 /// 字段版本号用于丢弃过期回读，并将失败回滚限定到未被后续写入更新的字段。
 actor ControlPipeline {
     let session: MonitorSessionProtocol
-    private let isMonitorAttached: @Sendable () async -> Bool
 
     private var _snapshot = MonitorSnapshot.empty
     private var fieldVersions: [MonitorField: UInt64] = [:]
@@ -201,10 +198,8 @@ actor ControlPipeline {
     private var eventSubscribers: [UUID: AsyncStream<PipelineEvent>.Continuation] = [:]
     private var confirmedStateSubscribers: [UUID: AsyncStream<SavedDeviceControlState>.Continuation] = [:]
 
-    init(session: MonitorSessionProtocol,
-         isMonitorAttached: @escaping @Sendable () async -> Bool = { true }) {
+    init(session: MonitorSessionProtocol) {
         self.session = session
-        self.isMonitorAttached = isMonitorAttached
     }
 
     deinit {
@@ -340,12 +335,11 @@ actor ControlPipeline {
 
     // MARK: - 统一写闸门 & 版本号机制
 
+    /// 纯网络控制：只要 TCP 会话已连接就允许写入，不要求显示器通过线缆挂载到本机。
+    /// 线缆挂载状态仅用于内建屏亮度跟随、系统 HDR 与媒体键屏幕匹配。
     func validateWriteGate(bypassPresetLock: Bool = false) async throws {
         guard await session.state.isConnected else {
             throw ControlError.notConnected
-        }
-        guard await isMonitorAttached() else {
-            throw ControlError.monitorNotAttached
         }
         if isPresetExclusive && !bypassPresetLock {
             throw ControlError.presetExclusive

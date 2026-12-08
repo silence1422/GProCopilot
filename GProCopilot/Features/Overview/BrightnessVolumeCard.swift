@@ -55,7 +55,7 @@ struct BrightnessVolumeCard: View {
                         jniKey: "g_disp__disp_back_light",
                         settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
                         rampDurationMs: 0,
-                        debounceMs: 25
+                        debounceMs: 70
                     )
                 },
                 onDiscreteCommit: { value in
@@ -103,16 +103,17 @@ struct BrightnessVolumeCard: View {
                 value: state.monitorVolume,
                 unit: "",
                 isEnabled: state.monitorControlAllowed,
-                unknownText: deviceUnknownText,
-                accessorySystemImage: state.monitorMuted == true
-                    ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                accessoryHelp: state.monitorMuted == true ? "取消静音" : "静音",
-                accessoryAction: {
-                    state.setMonitorMuted(!(state.monitorMuted ?? false))
-                }
+                unknownText: deviceUnknownText
             ) { value in
                 state.setMonitorVolume(value)
             }
+
+            ControlToggle(
+                title: "静音",
+                systemImage: "speaker.slash.fill",
+                isOn: state.monitorMutedBinding,
+                isEnabled: state.monitorControlAllowed
+            )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

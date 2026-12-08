@@ -56,9 +56,9 @@ extension AppState {
         }
     }
 
+    /// 纯网络切源：只要 TCP 已连接且 Agent 支持即可，不要求线缆挂载到本机。
     var canSwitchSource: Bool {
-        guard monitorControlAllowed else { return false }
-        return isConnected && agentCapabilities.sourceSwitch
+        isConnected && agentCapabilities.sourceSwitch
     }
 
     private func intBinding(_ get: @escaping () -> Int?,

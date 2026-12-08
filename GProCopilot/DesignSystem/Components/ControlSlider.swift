@@ -10,9 +10,6 @@ struct ControlSlider: View {
     var valueFormatter: ((Int) -> String)? = nil
     var isEnabled: Bool = true
     var unknownText: String = "正在读取设备值…"
-    var accessorySystemImage: String? = nil
-    var accessoryHelp: String = ""
-    var accessoryAction: (() -> Void)? = nil
     /// 连续拖动过程中的直写回调；为 nil 时沿用松手提交语义。
     var onLiveChange: ((Int) -> Void)? = nil
     /// 单次点击滑条轨道产生的离散跳变回调；为 nil 时回退 `onCommit`。
@@ -35,9 +32,6 @@ struct ControlSlider: View {
         valueFormatter: ((Int) -> String)? = nil,
         isEnabled: Bool = true,
         unknownText: String = "正在读取设备值…",
-        accessorySystemImage: String? = nil,
-        accessoryHelp: String = "",
-        accessoryAction: (() -> Void)? = nil,
         onLiveChange: ((Int) -> Void)? = nil,
         onDiscreteCommit: ((Int) -> Void)? = nil,
         onCommit: @escaping (Int) -> Void
@@ -50,9 +44,6 @@ struct ControlSlider: View {
         self.valueFormatter = valueFormatter
         self.isEnabled = isEnabled
         self.unknownText = unknownText
-        self.accessorySystemImage = accessorySystemImage
-        self.accessoryHelp = accessoryHelp
-        self.accessoryAction = accessoryAction
         self.onLiveChange = onLiveChange
         self.onDiscreteCommit = onDiscreteCommit
         self.onCommit = onCommit
@@ -89,19 +80,6 @@ struct ControlSlider: View {
                     .font(AppTypography.controlValue)
                     .foregroundStyle(AppColors.secondaryText)
                     .frame(minWidth: 48, alignment: .trailing)
-
-                if let accessorySystemImage, let accessoryAction {
-                    Button(action: accessoryAction) {
-                        Image(systemName: accessorySystemImage)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(AppColors.secondaryText)
-                            .frame(width: 22, height: 22)
-                            .background { Circle().fill(AppColors.controlFill) }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!isEnabled)
-                    .help(accessoryHelp)
-                }
             }
 
             if let value {

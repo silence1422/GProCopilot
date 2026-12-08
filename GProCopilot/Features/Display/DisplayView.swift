@@ -18,11 +18,9 @@ struct DisplayView: View {
             if !state.monitorControlAllowed {
                 StatusBanner(
                     title: "显示器控制已暂停",
-                    message: state.isConnected
-                        ? "显示器未连接到这台 Mac，或当前输入源已切走。"
-                        : "请先在设置页面连接显示器。",
+                    message: "请先在设置页面连接显示器。",
                     level: .warning,
-                    actionTitle: state.isConnected ? nil : "打开设备设置"
+                    actionTitle: "打开设备设置"
                 ) {
                     state.navigate(to: .settings)
                 }
@@ -98,8 +96,7 @@ struct DisplayView: View {
                         Text(currentModeLabel)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(minWidth: AppControlWidth.selector, alignment: .trailing)
+                    .frame(width: AppControlWidth.selector, alignment: .trailing)
                     .disabled(!state.monitorControlAllowed)
                     .accessibilityLabel("画面模式")
                     .accessibilityValue(currentModeLabel)
@@ -138,7 +135,7 @@ struct DisplayView: View {
                             jniKey: "g_disp__disp_back_light",
                             settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
                             rampDurationMs: 0,
-                            debounceMs: 25
+                            debounceMs: 70
                         )
                     },
                     onDiscreteCommit: { value in

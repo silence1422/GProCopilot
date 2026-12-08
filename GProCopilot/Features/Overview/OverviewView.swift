@@ -14,13 +14,6 @@ struct OverviewView: View {
                 MonitorConnectionCard()
             }
 
-            if state.isConnected && !state.monitorControlAllowed {
-                StatusBanner(
-                    title: "显示器未连接到这台 Mac",
-                    level: .warning
-                )
-            }
-
             BrightnessVolumeCard()
 
             DisplayModeCard()

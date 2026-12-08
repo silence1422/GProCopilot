@@ -17,7 +17,7 @@ struct SavedDeviceControlState: Codable, Equatable, Sendable {
     }
 }
 
-/// 根据挂载、跟随、预设和静音状态规划重连恢复，跳过无差异字段。
+/// 根据连接、跟随、预设和静音状态规划重连恢复，跳过无差异字段。
 struct ConnectionRestorePlan: Equatable {
     var targetBacklight: Int?
     var targetVolume: Int?
@@ -30,14 +30,13 @@ struct ConnectionRestorePlan: Equatable {
     static func resolve(
         restoreOnConnect: Bool,
         isConnected: Bool,
-        isMonitorAttached: Bool,
         saved: SavedDeviceControlState?,
         current: SavedDeviceControlState,
         brightnessSyncActive: Bool,
         skipBacklightForProfile: Bool,
         volumeSetMayUnmute: Bool = true
     ) -> ConnectionRestorePlan {
-        guard restoreOnConnect, isConnected, isMonitorAttached,
+        guard restoreOnConnect, isConnected,
               let saved, !saved.isEmpty else {
             return ConnectionRestorePlan()
         }

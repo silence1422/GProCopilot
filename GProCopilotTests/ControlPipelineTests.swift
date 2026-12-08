@@ -560,19 +560,19 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertEqual(operations, ["HIDL", "atmosphere_light_switcher_pm2=0", "HIDL", "atmosphere_light_switcher_pm2=2"])
     }
 
-    func testLightWritesRespectAttachmentGate() async throws {
+    func testLightWritesSucceedWithoutLocalAttachment() async throws {
         let session = FakeSession()
         await session.setConnected()
-        let pipeline = ControlPipeline(session: session, isMonitorAttached: { false })
-        do { try await pipeline.setLightMode(0); XCTFail("detached must fail") }
-        catch let error as ControlError { XCTAssertEqual(error, .monitorNotAttached) }
+        // 纯网络控制：线缆是否挂载到本机不再限制写入。
+        let pipeline = ControlPipeline(session: session)
+        try await pipeline.setLightMode(0)
         let calls = await session.lightCalls
-        XCTAssertTrue(calls.isEmpty)
+        XCTAssertFalse(calls.isEmpty, "已连接时即使未挂载到本机也应允许网络写入")
     }
 
-    func testUnifiedWriteGateRejectsDisconnectedAndDetached() async {
+    func testUnifiedWriteGateRejectsOnlyDisconnected() async {
         let session = FakeSession()
-        let pipeline = ControlPipeline(session: session, isMonitorAttached: { false })
+        let pipeline = ControlPipeline(session: session)
 
         // 1. 未连接拒绝
         do {
@@ -584,16 +584,15 @@ final class ControlPipelineTests: XCTestCase {
             XCTFail("意外错误: \(error)")
         }
 
-        // 2. 已连接但未挂载到本机拒绝
+        // 2. 已连接即可写入，不再要求显示器挂载到本机
         await session.setConnected()
         do {
             try await pipeline.setLocalDimming(2)
-            XCTFail("未挂载时应拒绝写入")
-        } catch let err as ControlError {
-            XCTAssertEqual(err, .monitorNotAttached)
         } catch {
-            XCTFail("意外错误: \(error)")
+            XCTFail("已连接时应允许纯网络写入: \(error)")
         }
+        let value = await pipeline.snapshot.localDimming
+        XCTAssertEqual(value, 2)
     }
 
     func testWriteFailureRollsBackOnlyUnchangedFields() async throws {
@@ -741,30 +740,19 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertEqual(finalValue, 85)
     }
 
-    func testAsyncAttachmentGateReadsMainActorStateSafely() async throws {
-        @MainActor
-        final class MainActorAttachment {
-            var attached = true
-        }
+    func testNetworkWritesDoNotDependOnLocalAttachment() async throws {
         let session = FakeSession()
         await session.setConnected()
-        let holder = await MainActorAttachment()
-        let pipeline = ControlPipeline(
-            session: session,
-            isMonitorAttached: { await holder.attached }
-        )
+        let pipeline = ControlPipeline(session: session)
 
         try await pipeline.setBacklight(72, debounceMs: 0)
         let written = await pipeline.snapshot.backlight
         XCTAssertEqual(written, 72)
 
-        await MainActor.run { holder.attached = false }
-        do {
-            try await pipeline.setBacklight(50, debounceMs: 0)
-            XCTFail("未挂载时应拒绝写入")
-        } catch let error as ControlError {
-            XCTAssertEqual(error, .monitorNotAttached)
-        }
+        // 线缆挂载状态不再参与写闸门：连续网络写入始终可用。
+        try await pipeline.setBacklight(50, debounceMs: 0)
+        let afterDetach = await pipeline.snapshot.backlight
+        XCTAssertEqual(afterDetach, 50, "未挂载到本机时仍应允许网络控制")
     }
 
     @MainActor
@@ -774,7 +762,7 @@ final class ControlPipelineTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let session = FakeSession()
         await session.setConnected()
-        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        let state = AppState(session: session, defaults: defaults)
         func waitFor(_ condition: @escaping () async -> Bool,
                      line: UInt = #line) async {
             let deadline = Date().addingTimeInterval(2)
@@ -783,6 +771,8 @@ final class ControlPipelineTests: XCTestCase {
             XCTAssertTrue(satisfied, line: line)
         }
         await waitFor { state.isConnected && state.monitorControlAllowed }
+        // 等待 AppState 的快照订阅完成首帧同步，避免初始空快照覆盖紧接着的乐观写入。
+        try? await Task.sleep(nanoseconds: 80_000_000)
         state.lightModeBinding.wrappedValue = 0
         XCTAssertEqual(state.snapshot.lightMode, 0)
         await waitFor { await session.settingSetCalls.contains { $0.0 == "atmosphere_light_switcher_pm2" && $0.1 == "0" } }
@@ -814,7 +804,7 @@ final class ControlPipelineTests: XCTestCase {
 
         let session = FakeSession()
         await session.setConnected()
-        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        let state = AppState(session: session, defaults: defaults)
         // 等待 AppState.startPipelines 订阅并同步初始连接态
         try await Task.sleep(nanoseconds: 80_000_000)
 

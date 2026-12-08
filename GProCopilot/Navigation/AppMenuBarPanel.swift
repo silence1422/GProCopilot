@@ -118,7 +118,7 @@ struct AppMenuBarPanel: View {
                         jniKey: "g_disp__disp_back_light",
                         settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
                         rampDurationMs: 0,
-                        debounceMs: 25
+                        debounceMs: 70
                     )
                 },
                 onDiscreteCommit: { value in
@@ -336,16 +336,14 @@ struct AppMenuBarPanel: View {
     }
 
     private var statusLine: String {
-        if case .connecting = state.connectionStatus { return "连接中…" }
-        guard state.isConnected else { return "未连接" }
-        guard state.monitorControlAllowed else { return "已连接 · 显示器未连接到本机" }
-        return "已连接"
+        switch state.connectionStatus {
+        case .connecting: return "连接中…"
+        case .connected: return "已连接"
+        case .disconnected: return "未连接"
+        }
     }
 
     private var statusLevel: AppStatusLevel {
-        if state.isConnected {
-            return state.monitorControlAllowed ? .success : .warning
-        }
         switch state.connectionStatus {
         case .connecting: return .warning
         case .connected: return .success

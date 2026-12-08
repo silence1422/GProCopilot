@@ -312,7 +312,7 @@ final class AppStateTests: XCTestCase {
 
         // 1. 正常恢复全部差异字段
         let full = ConnectionRestorePlan.resolve(
-            restoreOnConnect: true, isConnected: true, isMonitorAttached: true,
+            restoreOnConnect: true, isConnected: true,
             saved: saved, current: current,
             brightnessSyncActive: false, skipBacklightForProfile: false
         )
@@ -320,7 +320,7 @@ final class AppStateTests: XCTestCase {
 
         // 2. 开启亮度跟随 -> 跳过背光，仅恢复音量与静音
         let syncOn = ConnectionRestorePlan.resolve(
-            restoreOnConnect: true, isConnected: true, isMonitorAttached: true,
+            restoreOnConnect: true, isConnected: true,
             saved: saved, current: current,
             brightnessSyncActive: true, skipBacklightForProfile: false
         )
@@ -330,21 +330,21 @@ final class AppStateTests: XCTestCase {
 
         // 3. 定时预设激活 -> 跳过背光
         let profileActive = ConnectionRestorePlan.resolve(
-            restoreOnConnect: true, isConnected: true, isMonitorAttached: true,
+            restoreOnConnect: true, isConnected: true,
             saved: saved, current: current,
             brightnessSyncActive: false, skipBacklightForProfile: true
         )
         XCTAssertNil(profileActive.targetBacklight)
         XCTAssertEqual(profileActive.targetVolume, 40)
 
-        // 4. 未挂载到本机或关闭总开关 -> 跳过全部
+        // 4. 未连接或关闭总开关 -> 跳过全部
         XCTAssertTrue(ConnectionRestorePlan.resolve(
-            restoreOnConnect: true, isConnected: true, isMonitorAttached: false,
+            restoreOnConnect: true, isConnected: false,
             saved: saved, current: current,
             brightnessSyncActive: false, skipBacklightForProfile: false
         ).isEmpty)
         XCTAssertTrue(ConnectionRestorePlan.resolve(
-            restoreOnConnect: false, isConnected: true, isMonitorAttached: true,
+            restoreOnConnect: false, isConnected: true,
             saved: saved, current: current,
             brightnessSyncActive: false, skipBacklightForProfile: false
         ).isEmpty)
@@ -353,7 +353,7 @@ final class AppStateTests: XCTestCase {
         let mutedSaved = SavedDeviceControlState(backlight: 65, volume: 40, muted: true)
         let unmutedCurrent = SavedDeviceControlState(backlight: 65, volume: 20, muted: false)
         let mutedPlan = ConnectionRestorePlan.resolve(
-            restoreOnConnect: true, isConnected: true, isMonitorAttached: true,
+            restoreOnConnect: true, isConnected: true,
             saved: mutedSaved, current: unmutedCurrent,
             brightnessSyncActive: false, skipBacklightForProfile: false,
             volumeSetMayUnmute: true
@@ -481,5 +481,27 @@ final class AppStateTests: XCTestCase {
                       "初始化期间的刷新不能覆盖保存的目标音量：\(writes)")
         XCTAssertEqual(store.load(deviceId: "dev-1")?.volume, 35,
                        "初始化完成前刷新读到的 80 不应持久化")
+    }
+
+    // MARK: - 纯网络控制
+
+    func testMonitorControlAllowedOverNetworkWithoutLocalAttachment() async {
+        let suite = "AppStateTests.NetworkOnly.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = AppState(session: session, defaults: defaults,
+                             isMonitorAttached: { false })
+        await eventually { state.isConnected }
+
+        XCTAssertTrue(state.monitorControlAllowed,
+                      "只要 TCP 已连接就应允许显示器控制，不要求线缆挂载")
+        XCTAssertTrue(state.canSwitchSource)
+        XCTAssertTrue(state.isConnected && !state.isMonitorAttachedToMac)
+
+        state.setMonitorVolume(35)
+        await eventually { await session.writes.contains("volume=35") }
     }
 }

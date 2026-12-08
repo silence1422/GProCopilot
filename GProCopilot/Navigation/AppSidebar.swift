@@ -133,7 +133,7 @@ struct AppSidebar: View {
 
     private var connectionLevel: AppStatusLevel {
         if state.isConnected {
-            return state.monitorControlAllowed ? .success : .warning
+            return state.isMonitorAttachedToMac ? .success : .warning
         }
         switch state.connectionStatus {
         case .connecting: return .warning
@@ -144,7 +144,7 @@ struct AppSidebar: View {
 
     private var connectionText: String {
         if state.isConnected {
-            return state.monitorControlAllowed ? "显示器已连接" : "显示器未挂到本机"
+            return state.isMonitorAttachedToMac ? "显示器已连接" : "显示器未挂到本机"
         }
         switch state.connectionStatus {
         case .disconnected: return "未连接"

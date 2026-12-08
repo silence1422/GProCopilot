@@ -191,7 +191,7 @@ final class AudioExpansionTests: XCTestCase {
     private func makePipeline() async -> (ControlPipeline, FakeSession) {
         let session = FakeSession()
         await session.setConnected()
-        let pipeline = ControlPipeline(session: session, isMonitorAttached: { true })
+        let pipeline = ControlPipeline(session: session)
         return (pipeline, session)
     }
 

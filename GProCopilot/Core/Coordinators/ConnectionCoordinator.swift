@@ -1,5 +1,14 @@
 import AppKit
 import Foundation
+import Network
+
+/// 显示器端 Agent 卸载流程的 UI 状态。
+enum AgentUninstallState: Equatable {
+    case idle
+    case running
+    case succeeded
+    case failed(String)
+}
 
 /// 负责显示器的发现、首次 ADB 配置与原生配对、日常无 ADB 重连、设备身份校验、
 /// EDID 机型档案绑定与本机挂载检测。
@@ -11,6 +20,7 @@ final class ConnectionCoordinator: ObservableObject {
     typealias PairingHandler = @Sendable (_ host: String,
                                           _ package: String) -> Result<AgentCredentials, Error>
     typealias EDIDReader = @Sendable () -> MonitorEDIDReadResult
+    typealias UninstallHandler = @Sendable (_ host: String, _ package: String) -> Result<Void, Error>
 
     @Published private(set) var savedMonitor: SavedMonitor?
     @Published private(set) var candidates: [MonitorCandidate] = []
@@ -22,6 +32,7 @@ final class ConnectionCoordinator: ObservableObject {
     @Published private(set) var activeMonitorModel: MonitorModel = MonitorModelRegistry.unidentified
     @Published private(set) var monitorEDIDIdentifier: String?
     @Published private(set) var isMonitorAttachedToMac = false
+    @Published private(set) var agentUninstallState: AgentUninstallState = .idle
 
     let session: MonitorSessionProtocol
     let defaultPort: Int
@@ -35,8 +46,18 @@ final class ConnectionCoordinator: ObservableObject {
     private let provisionHandler: ProvisionHandler
     private let pairingHandler: PairingHandler
     private let edidReader: EDIDReader
+    private let uninstallHandler: UninstallHandler
+    private let networkMonitorEnabled: Bool
+    private let networkReconnectDebounce: Duration
+    private let reconnectBackoff: [Duration]
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "com.silencelee.gprocopilot.networkpath")
+    private var isMonitoringNetwork = false
     private var sessionTask: Task<Void, Never>?
     private var screenObserver: NSObjectProtocol?
+    private var networkReconnectTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectAttempt = 0
     private var workflowGeneration: UInt64 = 0
     /// 最近一次 EDID 读取结果。媒体键每次按下都要匹配设备，不能每次都枚举 IOKit。
     private var lastEDIDResult: MonitorEDIDReadResult = .unavailable
@@ -49,11 +70,18 @@ final class ConnectionCoordinator: ObservableObject {
          discoverHandler: DiscoverHandler? = nil,
          provisionHandler: ProvisionHandler? = nil,
          pairingHandler: PairingHandler? = nil,
-         edidReader: EDIDReader? = nil) {
+         uninstallHandler: UninstallHandler? = nil,
+         edidReader: EDIDReader? = nil,
+         networkMonitorEnabled: Bool = true,
+         networkReconnectDebounce: Duration = .milliseconds(1500),
+         reconnectBackoff: [Duration] = [.seconds(3), .seconds(8), .seconds(20)]) {
         self.session = session
         self.credentialsStore = credentialsStore
         self.defaults = defaults
         self.defaultPort = defaultPort
+        self.networkMonitorEnabled = networkMonitorEnabled
+        self.networkReconnectDebounce = networkReconnectDebounce
+        self.reconnectBackoff = reconnectBackoff
 
         let activeProvisioner = provisioner ?? AdbProvisioner()
         self.discoverHandler = discoverHandler ?? {
@@ -68,6 +96,9 @@ final class ConnectionCoordinator: ObservableObject {
         self.pairingHandler = pairingHandler ?? { host, package in
             activeProvisioner.pairMonitor(host: host, package: package)
         }
+        self.uninstallHandler = uninstallHandler ?? { host, package in
+            activeProvisioner.uninstallAgent(host: host, package: package)
+        }
         self.edidReader = edidReader ?? { MonitorEDIDReader.readCurrentMonitor() }
 
         self.savedMonitor = MonitorConnectionPreferences.load(from: defaults)
@@ -77,6 +108,11 @@ final class ConnectionCoordinator: ObservableObject {
 
     deinit {
         sessionTask?.cancel()
+        networkReconnectTask?.cancel()
+        reconnectTask?.cancel()
+        if isMonitoringNetwork {
+            pathMonitor.cancel()
+        }
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
         }
@@ -109,6 +145,46 @@ final class ConnectionCoordinator: ObservableObject {
                 }
             }
         }
+        startNetworkMonitorIfNeeded()
+    }
+
+    /// 监听网络路径变化：回到显示器所在局域网后，防抖自动恢复已保存的连接。
+    private func startNetworkMonitorIfNeeded() {
+        guard networkMonitorEnabled, !isMonitoringNetwork else { return }
+        isMonitoringNetwork = true
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathUpdate(isSatisfied: satisfied)
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
+
+    /// 网络路径变化的内部入口（测试可直接调用）。
+    func handleNetworkPathUpdate(isSatisfied: Bool) {
+        guard isSatisfied else {
+            networkReconnectTask?.cancel()
+            networkReconnectTask = nil
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            return
+        }
+        // 网络恢复视为新一轮连接机会，重置退避计数。
+        reconnectAttempt = 0
+        guard savedMonitor != nil, !isConnected, !isSetupInProgress else { return }
+
+        networkReconnectTask?.cancel()
+        let delay = networkReconnectDebounce
+        networkReconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            guard self.savedMonitor != nil,
+                  !self.isConnected,
+                  !self.isSetupInProgress else { return }
+            self.onLog?(.info, "网络已恢复，自动重连已保存的显示器")
+            await self.restoreSavedMonitor()
+        }
     }
 
     var isConnected: Bool { sessionState.isConnected }
@@ -135,6 +211,7 @@ final class ConnectionCoordinator: ObservableObject {
 
     func discoverMonitors() async {
         guard !isDiscovering else { return }
+        agentUninstallState = .idle
         isDiscovering = true
         setupError = nil
         let saved = savedMonitor
@@ -157,6 +234,8 @@ final class ConnectionCoordinator: ObservableObject {
     func setupMonitor(_ candidate: MonitorCandidate) async {
         workflowGeneration &+= 1
         let gen = workflowGeneration
+        cancelAutomaticReconnect()
+        agentUninstallState = .idle
         isSetupInProgress = true
         setupError = nil
         setupMessage = "正在配置显示器 Agent..."
@@ -273,6 +352,7 @@ final class ConnectionCoordinator: ObservableObject {
         refreshAttachmentState()
         rebuildActiveMonitorProfileCache()
         onLog?(.info, "已配置并连接显示器 \(record.host)")
+        cancelAutomaticReconnect()
         onConnected?()
     }
 
@@ -282,6 +362,7 @@ final class ConnectionCoordinator: ObservableObject {
         guard let saved = savedMonitor else { return }
         workflowGeneration &+= 1
         let gen = workflowGeneration
+        agentUninstallState = .idle
         isSetupInProgress = true
         setupError = nil
         setupMessage = "正在连接已保存的显示器..."
@@ -340,6 +421,7 @@ final class ConnectionCoordinator: ObservableObject {
         refreshActiveMonitorProfileIfPossible()
         rebuildActiveMonitorProfileCache()
         onLog?(.info, "已重新连接显示器 \(saved.host)")
+        cancelAutomaticReconnect()
         onConnected?()
     }
 
@@ -347,6 +429,9 @@ final class ConnectionCoordinator: ObservableObject {
 
     func forgetSavedMonitor() async {
         workflowGeneration &+= 1
+        cancelAutomaticReconnect()
+        networkReconnectTask?.cancel()
+        networkReconnectTask = nil
         let previous = savedMonitor
         await session.disconnect()
         sessionState = .disconnected
@@ -361,6 +446,75 @@ final class ConnectionCoordinator: ObservableObject {
         MonitorConnectionPreferences.clear(from: defaults)
         rebuildActiveMonitorProfileCache()
         onLog?(.info, "已忘记已保存的显示器与配对凭据")
+    }
+
+    // MARK: - 卸载显示器端 Agent
+
+    /// 通过无线 ADB 卸载显示器端 Agent，成功后清理本机保存的配对凭据。
+    func uninstallAgent() async {
+        guard let saved = savedMonitor else {
+            agentUninstallState = .failed("尚未配置显示器")
+            return
+        }
+        guard !isSetupInProgress else { return }
+
+        workflowGeneration &+= 1
+        let gen = workflowGeneration
+        cancelAutomaticReconnect()
+        networkReconnectTask?.cancel()
+        networkReconnectTask = nil
+        isSetupInProgress = true
+        setupError = nil
+        setupMessage = "正在卸载显示器端 Agent..."
+        agentUninstallState = .running
+
+        let package = saved.packageName ?? AgentIdentity.package
+        let handler = uninstallHandler
+        let result = await Task.detached(priority: .userInitiated) {
+            handler(saved.host, package)
+        }.value
+
+        guard workflowGeneration == gen else { return }
+        isSetupInProgress = false
+        setupMessage = nil
+
+        switch result {
+        case .success:
+            await forgetSavedMonitor()
+            agentUninstallState = .succeeded
+            onLog?(.info, "已卸载显示器端 Agent 并清理本机配对凭据")
+        case .failure(let error):
+            agentUninstallState = .failed(error.localizedDescription)
+            onLog?(.error, "卸载显示器端 Agent 失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - 异常断开后的自动重连
+
+    private func scheduleAutomaticReconnect() {
+        guard reconnectAttempt < reconnectBackoff.count else {
+            onLog?(.warn, "自动重连次数已达上限（\(reconnectBackoff.count) 次），等待手动重连")
+            return
+        }
+        let delay = reconnectBackoff[reconnectAttempt]
+        reconnectAttempt += 1
+        let attempt = reconnectAttempt
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            guard self.savedMonitor != nil,
+                  !self.isConnected,
+                  !self.isSetupInProgress else { return }
+            self.onLog?(.info, "显示器异常断开，正在第 \(attempt) 次自动重连")
+            await self.restoreSavedMonitor()
+        }
+    }
+
+    private func cancelAutomaticReconnect() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectAttempt = 0
     }
 
     // MARK: - EDID 档案与挂载检测
@@ -392,13 +546,20 @@ final class ConnectionCoordinator: ObservableObject {
     }
 
     private func handleSessionStateChanged(_ state: MonitorSessionState) {
-        if sessionState.isConnected && !state.isConnected {
+        let wasConnected = sessionState.isConnected
+        if wasConnected && !state.isConnected {
             onLog?(.info, "显示器连接已断开")
         }
         sessionState = state
         if case .connected = state {
+            cancelAutomaticReconnect()
             refreshAttachmentState()
             refreshActiveMonitorProfileIfPossible()
+        } else if case .failed = state,
+                  savedMonitor != nil,
+                  wasConnected || reconnectAttempt > 0 {
+            // 已建立的会话异常断开（或退避重连再次失败）时继续按上限重试。
+            scheduleAutomaticReconnect()
         }
         rebuildActiveMonitorProfileCache()
     }
