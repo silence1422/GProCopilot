@@ -131,4 +131,59 @@ final class AdbProvisionerTests: XCTestCase {
         XCTAssertFalse(AdbProvisioner.isListening(procNetTcp: ipv4Established, port: 39876))
         XCTAssertFalse(AdbProvisioner.isListening(procNetTcp: "", port: 39877))
     }
+
+    func testUninstallAgentStopsPackageAndCleansDeviceFiles() throws {
+        var commands: [String] = []
+        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+            let joined = args.joined(separator: " ")
+            commands.append(joined)
+            if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+            if joined.contains("getprop ro.product.model") { return .init(output: "MiTV-MFFU1\n", exitCode: 0) }
+            if joined.contains("uninstall") { return .init(output: "Success\n", exitCode: 0) }
+            return .init(output: "", exitCode: 0)
+        }
+
+        try provisioner.uninstallAgent(host: "192.0.2.42", package: AgentIdentity.package).get()
+
+        XCTAssertTrue(commands.contains { $0.contains("am force-stop \(AgentIdentity.package)") },
+                      "卸载前应先停止 Agent 进程")
+        XCTAssertTrue(commands.contains { $0.contains("uninstall \(AgentIdentity.package)") },
+                      "应通过 ADB 卸载显示器端 Agent")
+        XCTAssertTrue(commands.contains { $0.contains("rm -rf /sdcard/Android/data/\(AgentIdentity.package)") },
+                      "应兜底清理设备端应用目录与配对文件")
+    }
+
+    func testUninstallAgentReportsFailureWhenAdbRejects() {
+        var commands: [String] = []
+        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+            let joined = args.joined(separator: " ")
+            commands.append(joined)
+            if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+            if joined.contains("getprop ro.product.model") { return .init(output: "MiTV-MFFU1\n", exitCode: 0) }
+            if joined.contains("uninstall") {
+                return .init(output: "Failure [DELETE_FAILED_INTERNAL_ERROR]\n", exitCode: 1)
+            }
+            return .init(output: "", exitCode: 0)
+        }
+
+        if case .success = provisioner.uninstallAgent(host: "192.0.2.42") {
+            XCTFail("ADB 卸载失败时应返回失败结果")
+        }
+        XCTAssertTrue(commands.contains { $0.contains("am start-foreground-service") },
+                      "卸载失败后应重启 Agent，避免设备端进程停留在 force-stop 状态")
+    }
+
+    func testUninstallAgentTreatsAlreadyRemovedPackageAsSuccess() throws {
+        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+            let joined = args.joined(separator: " ")
+            if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+            if joined.contains("getprop ro.product.model") { return .init(output: "MiTV-MFFU1\n", exitCode: 0) }
+            if joined.contains("uninstall") {
+                return .init(output: "Failure [not installed for 0]\n", exitCode: 1)
+            }
+            return .init(output: "", exitCode: 0)
+        }
+
+        try provisioner.uninstallAgent(host: "192.0.2.42").get()
+    }
 }

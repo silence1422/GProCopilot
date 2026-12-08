@@ -98,6 +98,7 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
 
     private func shouldIntercept(_ kind: MediaKeyKind,
                                  canControl: Bool = true,
+                                 targetAttached: Bool = true,
                                  brightness: Bool = true,
                                  volume: Bool = true,
                                  syncActive: Bool = false,
@@ -106,6 +107,7 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
         MediaKeyInterception.shouldHandle(
             kind: kind,
             canControl: canControl,
+            targetAttached: targetAttached,
             brightnessKeysEnabled: brightness,
             volumeKeysEnabled: volume,
             brightnessSyncActive: syncActive,
@@ -116,6 +118,9 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
     func testMediaKeyInterceptionPolicies() {
         XCTAssertFalse(shouldIntercept(.brightnessUp, canControl: false))
         XCTAssertFalse(shouldIntercept(.volumeUp, canControl: false))
+        // 纯网络控制下媒体键仍要求目标显示器已挂载到本机，避免误控另一台外接屏。
+        XCTAssertFalse(shouldIntercept(.brightnessUp, targetAttached: false))
+        XCTAssertFalse(shouldIntercept(.volumeUp, targetAttached: false))
 
         XCTAssertTrue(shouldIntercept(.brightnessUp))
         XCTAssertFalse(shouldIntercept(.brightnessUp, mouseOnMonitor: false))

@@ -22,11 +22,9 @@ struct AudioView: View {
             if !state.monitorControlAllowed {
                 StatusBanner(
                     title: "显示器控制已暂停",
-                    message: state.isConnected
-                        ? "显示器未连接到这台 Mac，或当前输入源已切走。"
-                        : "请先在设置页面连接显示器。",
+                    message: "请先在设置页面连接显示器。",
                     level: .warning,
-                    actionTitle: state.isConnected ? nil : "打开设备设置"
+                    actionTitle: "打开设备设置"
                 ) {
                     state.navigate(to: .settings)
                 }
@@ -63,13 +61,7 @@ struct AudioView: View {
                     value: state.monitorVolume,
                     unit: "",
                     isEnabled: state.monitorControlAllowed,
-                    unknownText: deviceUnknownText,
-                    accessorySystemImage: state.monitorMuted == true
-                        ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                    accessoryHelp: state.monitorMuted == true ? "取消静音" : "静音",
-                    accessoryAction: {
-                        state.setMonitorMuted(!(state.monitorMuted ?? false))
-                    }
+                    unknownText: deviceUnknownText
                 ) { value in
                     state.setMonitorVolume(value)
                 }

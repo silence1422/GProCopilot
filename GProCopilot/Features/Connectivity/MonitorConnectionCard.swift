@@ -3,8 +3,31 @@ import SwiftUI
 /// 显示器发现、配对与连接恢复入口。
 struct MonitorConnectionCard: View {
     @EnvironmentObject private var state: AppState
-    @State private var confirmForget = false
+    @State private var confirmation: ConfirmationAction?
     var showsDeviceInformation: Bool = false
+
+    private enum ConfirmationAction: String, Identifiable {
+        case forget
+        case uninstallAgent
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .forget: return "忘记已保存的显示器？"
+            case .uninstallAgent: return "卸载显示器端 Agent？"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .forget:
+                return "这会删除本机保存的连接记录与配对凭据，之后可重新配置或切换其他显示器"
+            case .uninstallAgent:
+                return "需要通过无线 ADB 连接到显示器。卸载会清除显示器端的 Agent 应用与配对文件，并删除本机保存的配对凭据；之后需重新配对才能恢复控制。"
+            }
+        }
+    }
 
     var body: some View {
         GlassCard {
@@ -22,17 +45,30 @@ struct MonitorConnectionCard: View {
                 if showsDeviceInformation {
                     CardDivider()
                     deviceInformation
+                    uninstallStatus
                 }
             }
         }
-        .confirmationDialog("忘记已保存的显示器？", isPresented: $confirmForget,
-                            titleVisibility: .visible) {
-            Button("忘记并允许配置其他显示器", role: .destructive) {
-                state.forgetSavedMonitor()
+        .confirmationDialog(
+            confirmation?.title ?? "",
+            isPresented: Binding(get: { confirmation != nil },
+                                 set: { if !$0 { confirmation = nil } }),
+            titleVisibility: .visible,
+            presenting: confirmation
+        ) { action in
+            switch action {
+            case .forget:
+                Button("忘记并允许配置其他显示器", role: .destructive) {
+                    state.forgetSavedMonitor()
+                }
+            case .uninstallAgent:
+                Button("卸载并清理", role: .destructive) {
+                    state.uninstallAgent()
+                }
             }
             Button("取消", role: .cancel) {}
-        } message: {
-            Text("这会删除本机保存的连接记录与配对凭据，之后可重新配置或切换其他显示器")
+        } message: { action in
+            Text(action.message)
         }
     }
 
@@ -87,7 +123,7 @@ struct MonitorConnectionCard: View {
                 Button("重新搜索") { state.discoverMonitors() }
                     .appButton()
                 if state.savedMonitor != nil {
-                    Button("忘记已保存的显示器") { confirmForget = true }
+                    Button("忘记已保存的显示器") { confirmation = .forget }
                         .appButton()
                 }
             }
@@ -107,7 +143,7 @@ struct MonitorConnectionCard: View {
                         Button("重新搜索") { state.discoverMonitors() }
                             .appButton()
                     }
-                    Button("忘记此显示器") { confirmForget = true }
+                    Button("忘记此显示器") { confirmation = .forget }
                         .appButton()
                 }
             } else {
@@ -129,7 +165,7 @@ struct MonitorConnectionCard: View {
                         .appButton(prominent: true)
                     Button("重新搜索") { state.discoverMonitors() }
                         .appButton()
-                    Button("忘记此显示器") { confirmForget = true }
+                    Button("忘记此显示器") { confirmation = .forget }
                         .appButton()
                 }
             } else {
@@ -161,6 +197,41 @@ struct MonitorConnectionCard: View {
                 DeviceStatusIndicator(level: state.isConnected ? .success : .neutral,
                                       text: "\(state.agentPort)")
             }
+            SettingsRow(title: "显示器端 Agent", systemImage: "trash") {
+                if state.agentUninstallState == .running {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("卸载并清理", role: .destructive) {
+                        confirmation = .uninstallAgent
+                    }
+                    .appButton()
+                    .disabled(state.savedMonitor == nil || state.isMonitorSetupInProgress)
+                    .help("需要通过无线 ADB 连接显示器")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var uninstallStatus: some View {
+        switch state.agentUninstallState {
+        case .running:
+            HStack(spacing: AppSpacing.sm) {
+                ProgressView().controlSize(.small)
+                Text("正在卸载显示器端 Agent…")
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.secondaryText)
+            }
+        case .succeeded:
+            StatusBanner(
+                title: "显示器端 Agent 已卸载",
+                message: "设备端 Agent 与本机配对凭据已清理，重新配置显示器即可恢复控制。",
+                level: .info
+            )
+        case .failed(let message):
+            StatusBanner(title: "卸载失败", message: message, level: .warning)
+        case .idle:
+            EmptyView()
         }
     }
 

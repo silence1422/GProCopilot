@@ -293,6 +293,45 @@ final class AdbProvisioner {
             ? deviceId : nil
     }
 
+    /// 卸载显示器端 Agent：停止进程 → 卸载 APK → 兜底清理应用目录与配对文件。
+    ///
+    /// 仅用于设置页的显式清理入口；需要显示器已开启网络 ADB。
+    func uninstallAgent(host: String,
+                        package: String = AgentIdentity.package) -> Result<Void, Error> {
+        let target = Self.serial(forHost: host)
+        guard !target.isEmpty else {
+            return .failure(MonitorConnectionError("显示器地址为空"))
+        }
+
+        return withLock {
+            let (connected, state) = ensureConnected(target: target)
+            guard connected else {
+                return .failure(MonitorConnectionError("无法连接到显示器（ADB：\(state)）"))
+            }
+
+            _ = run(["-s", target, "shell", "am force-stop \(package)"], timeout: 10)
+            let uninstall = run(["-s", target, "uninstall", package], timeout: 30)
+            let output = uninstall.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = output.lowercased()
+            // 应用已被其他方式移除时目标已达成，继续清理本机凭据。
+            let alreadyRemoved = lower.contains("not installed") || lower.contains("unknown package")
+            guard alreadyRemoved || (uninstall.exitCode == 0 && lower.contains("success")) else {
+                // force-stop 会把包留在 Android stopped 状态；卸载失败时尽量重启，
+                // 否则用户只能重新走完整的 ADB 配置流程才能恢复连接。
+                _ = startAgentForegroundService(package: package, target: target)
+                return .failure(MonitorConnectionError(
+                    output.isEmpty ? "卸载显示器端 Agent 失败" : "卸载显示器端 Agent 失败：\(output.prefix(200))"))
+            }
+
+            // 卸载通常已清理外部数据目录；这里兜底删除配对文件与残留 APK。
+            _ = run([
+                "-s", target, "shell",
+                "rm -rf /sdcard/Android/data/\(package) /data/local/tmp/GProCopilotAgent.apk",
+            ], timeout: 15)
+            return .success(())
+        }
+    }
+
     func deviceState(host: String) -> String {
         let target = Self.serial(forHost: host)
         guard !target.isEmpty else { return "unknown" }

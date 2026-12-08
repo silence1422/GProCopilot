@@ -560,19 +560,18 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertEqual(operations, ["HIDL", "atmosphere_light_switcher_pm2=0", "HIDL", "atmosphere_light_switcher_pm2=2"])
     }
 
-    func testLightWritesRespectAttachmentGate() async throws {
+    func testLightWritesSucceedWhenConnected() async throws {
         let session = FakeSession()
         await session.setConnected()
-        let pipeline = ControlPipeline(session: session, isMonitorAttached: { false })
-        do { try await pipeline.setLightMode(0); XCTFail("detached must fail") }
-        catch let error as ControlError { XCTAssertEqual(error, .monitorNotAttached) }
+        let pipeline = ControlPipeline(session: session)
+        try await pipeline.setLightMode(0)
         let calls = await session.lightCalls
-        XCTAssertTrue(calls.isEmpty)
+        XCTAssertFalse(calls.isEmpty, "已连接时应允许氛围灯写入")
     }
 
-    func testUnifiedWriteGateRejectsDisconnectedAndDetached() async {
+    func testUnifiedWriteGateRejectsOnlyDisconnected() async {
         let session = FakeSession()
-        let pipeline = ControlPipeline(session: session, isMonitorAttached: { false })
+        let pipeline = ControlPipeline(session: session)
 
         // 1. 未连接拒绝
         do {
@@ -584,16 +583,15 @@ final class ControlPipelineTests: XCTestCase {
             XCTFail("意外错误: \(error)")
         }
 
-        // 2. 已连接但未挂载到本机拒绝
+        // 2. 已连接即可写入，不再要求显示器挂载到本机
         await session.setConnected()
         do {
             try await pipeline.setLocalDimming(2)
-            XCTFail("未挂载时应拒绝写入")
-        } catch let err as ControlError {
-            XCTAssertEqual(err, .monitorNotAttached)
         } catch {
-            XCTFail("意外错误: \(error)")
+            XCTFail("已连接时应允许纯网络写入: \(error)")
         }
+        let value = await pipeline.snapshot.localDimming
+        XCTAssertEqual(value, 2)
     }
 
     func testWriteFailureRollsBackOnlyUnchangedFields() async throws {
@@ -741,30 +739,18 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertEqual(finalValue, 85)
     }
 
-    func testAsyncAttachmentGateReadsMainActorStateSafely() async throws {
-        @MainActor
-        final class MainActorAttachment {
-            var attached = true
-        }
+    func testSequentialBacklightWritesUpdateSnapshot() async throws {
         let session = FakeSession()
         await session.setConnected()
-        let holder = await MainActorAttachment()
-        let pipeline = ControlPipeline(
-            session: session,
-            isMonitorAttached: { await holder.attached }
-        )
+        let pipeline = ControlPipeline(session: session)
 
         try await pipeline.setBacklight(72, debounceMs: 0)
         let written = await pipeline.snapshot.backlight
         XCTAssertEqual(written, 72)
 
-        await MainActor.run { holder.attached = false }
-        do {
-            try await pipeline.setBacklight(50, debounceMs: 0)
-            XCTFail("未挂载时应拒绝写入")
-        } catch let error as ControlError {
-            XCTAssertEqual(error, .monitorNotAttached)
-        }
+        try await pipeline.setBacklight(50, debounceMs: 0)
+        let updated = await pipeline.snapshot.backlight
+        XCTAssertEqual(updated, 50)
     }
 
     @MainActor
@@ -774,7 +760,7 @@ final class ControlPipelineTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let session = FakeSession()
         await session.setConnected()
-        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        let state = AppState(session: session, defaults: defaults)
         func waitFor(_ condition: @escaping () async -> Bool,
                      line: UInt = #line) async {
             let deadline = Date().addingTimeInterval(2)
@@ -783,6 +769,8 @@ final class ControlPipelineTests: XCTestCase {
             XCTAssertTrue(satisfied, line: line)
         }
         await waitFor { state.isConnected && state.monitorControlAllowed }
+        // 等待 AppState 的快照订阅完成首帧同步，避免初始空快照覆盖紧接着的乐观写入。
+        await waitFor { state.hasReceivedInitialSnapshot }
         state.lightModeBinding.wrappedValue = 0
         XCTAssertEqual(state.snapshot.lightMode, 0)
         await waitFor { await session.settingSetCalls.contains { $0.0 == "atmosphere_light_switcher_pm2" && $0.1 == "0" } }
@@ -814,7 +802,7 @@ final class ControlPipelineTests: XCTestCase {
 
         let session = FakeSession()
         await session.setConnected()
-        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        let state = AppState(session: session, defaults: defaults)
         // 等待 AppState.startPipelines 订阅并同步初始连接态
         try await Task.sleep(nanoseconds: 80_000_000)
 
@@ -988,5 +976,89 @@ final class ControlPipelineTests: XCTestCase {
 
         let unread = ControlOptionCatalog.resolvedOptions(ControlOptionCatalog.Color.gamut, selection: -1)
         XCTAssertEqual(unread.last, LabeledOption(label: "—", value: -1))
+    }
+
+    // MARK: - 拖动直写与背光回声
+
+    func testLiveBacklightWriteSuppressesSnapshotBroadcast() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        let log = SnapshotLog()
+        let stream = await pipeline.subscribeSnapshots()
+        let consumer = Task { for await snap in stream { log.append(snap) } }
+        try await Task.sleep(for: .milliseconds(50))
+        let initialCount = log.values.count
+        XCTAssertGreaterThanOrEqual(initialCount, 1)
+
+        try await pipeline.setBacklight(60, debounceMs: 0, notifySnapshot: false)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(log.values.count, initialCount, "拖动直写不应广播快照")
+        let internalValue = await pipeline.snapshot.backlight
+        XCTAssertEqual(internalValue, 60, "管线内部仍应记录最新目标值")
+
+        try await pipeline.setBacklight(70, debounceMs: 0)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(log.values.last?.backlight, 70, "松手提交应广播最终快照")
+        consumer.cancel()
+    }
+
+    func testRecentBacklightWriteIgnoresLateDeviceEcho() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, backlightEchoCooldown: 0.35)
+        await pipeline.start()
+
+        try await pipeline.setBacklight(80, debounceMs: 0)
+        await session.emitDeviceState(MonitorDeviceState(volume: nil, muted: nil, backlight: 20))
+        try await Task.sleep(for: .milliseconds(60))
+
+        let value = await pipeline.snapshot.backlight
+        XCTAssertEqual(value, 80, "写后冷却期内不应被迟到的设备广播顶回")
+    }
+
+    func testAgentSourcedBacklightEchoIsIgnored() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, backlightEchoCooldown: 0)
+        await pipeline.start()
+
+        await session.emitDeviceState(MonitorDeviceState(volume: nil, muted: nil, backlight: 20),
+                                      source: "agent")
+        try await Task.sleep(for: .milliseconds(60))
+
+        let value = await pipeline.snapshot.backlight
+        XCTAssertNil(value, "Agent 自身回声不应写入背光状态")
+    }
+
+    func testBacklightEchoAppliesAfterCooldown() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, backlightEchoCooldown: 0)
+        await pipeline.start()
+
+        try await pipeline.setBacklight(80, debounceMs: 0)
+        await session.emitDeviceState(MonitorDeviceState(volume: nil, muted: nil, backlight: 20))
+        try await Task.sleep(for: .milliseconds(60))
+
+        let value = await pipeline.snapshot.backlight
+        XCTAssertEqual(value, 20, "冷却结束后应接受设备侧背光变化")
+    }
+}
+
+private final class SnapshotLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [MonitorSnapshot] = []
+
+    func append(_ snapshot: MonitorSnapshot) {
+        lock.lock()
+        items.append(snapshot)
+        lock.unlock()
+    }
+
+    var values: [MonitorSnapshot] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
     }
 }

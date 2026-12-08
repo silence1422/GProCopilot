@@ -32,6 +32,8 @@ final class BrightnessSyncCoordinator: ObservableObject {
     private var builtinTimer: Timer?
     private var hasRealtimeBrightnessObserver = false
     private var started = false
+    /// 用户拖动内建屏滑条期间抑制系统亮度通知刷新，松手后再同步最终值。
+    private var isUserDraggingBuiltin = false
 
     init(pipeline: ControlPipeline,
          session: MonitorSessionProtocol,
@@ -67,21 +69,33 @@ final class BrightnessSyncCoordinator: ObservableObject {
         controller?.resetCurrentCurve()
     }
 
-    func setBuiltinBrightness(_ value: Double, animated: Bool = false) {
+    func setBuiltinBrightness(_ value: Double, animated: Bool = false, publish: Bool = true) {
         let clamped = min(max(value, 0), 1)
         if animated {
-            builtinBrightness = clamped
+            if publish { builtinBrightness = clamped }
             builtinReader.ramp(
                 to: clamped,
                 durationMs: EaseOutQuadRamp.defaultDurationMs,
                 onComplete: { [weak self] final in
-                    self?.builtinBrightness = final
-                    if self?.isActive == true { self?.controller?.tick() }
+                    guard let self else { return }
+                    if publish { self.builtinBrightness = final }
+                    if self.isActive { self.controller?.tick() }
                 }
             )
         } else if builtinReader.setImmediate(clamped) {
-            builtinBrightness = clamped
+            if publish {
+                builtinBrightness = clamped
+                if isActive { controller?.tick() }
+            }
         }
+    }
+
+    func beginBuiltinBrightnessDrag() {
+        isUserDraggingBuiltin = true
+    }
+
+    func endBuiltinBrightnessDrag() {
+        isUserDraggingBuiltin = false
     }
 
     private func configureBrightnessObservation() {
@@ -89,7 +103,8 @@ final class BrightnessSyncCoordinator: ObservableObject {
         hasRealtimeBrightnessObserver = false
         if enabled, builtinReader.isAvailable {
             hasRealtimeBrightnessObserver = builtinReader.startBrightnessObserver { [weak self] value in
-                guard let self, !self.builtinReader.isRamping else { return }
+                guard let self, !self.isUserDraggingBuiltin,
+                      !self.builtinReader.isRamping else { return }
                 if self.builtinBrightness.map({ abs($0 - value) >= 0.001 }) ?? true {
                     self.builtinBrightness = value
                 }
@@ -103,7 +118,8 @@ final class BrightnessSyncCoordinator: ObservableObject {
         let pollInterval: TimeInterval = hasRealtimeBrightnessObserver ? 5.0 : 2.0
         builtinTimer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.builtinReader.isRamping,
+                guard let self, !self.isUserDraggingBuiltin,
+                      !self.builtinReader.isRamping,
                       BuiltinBrightnessPolling.shouldPoll(
                         isActive: self.isActive, hasVisibleWindow: self.hasVisibleUI()) else { return }
                 if let current = self.builtinReader.current(),

@@ -33,6 +33,6 @@ enum AppSpacing {
 
 enum AppControlWidth {
     /// 显示设置里离散选择器的统一宽度；改这一个值即可影响所有 ControlPicker。
-    static let selector: CGFloat = 90
+    static let selector: CGFloat = 136
     static let value: CGFloat = 48
 }

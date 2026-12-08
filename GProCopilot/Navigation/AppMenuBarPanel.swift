@@ -118,9 +118,13 @@ struct AppMenuBarPanel: View {
                         jniKey: "g_disp__disp_back_light",
                         settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
                         rampDurationMs: 0,
-                        debounceMs: 25
+                        debounceMs: 0,
+                        live: true
                     )
                 },
+                liveThrottleInterval: 0.04,
+                onEditingBegan: { state.beginMonitorBacklightDrag() },
+                onEditingEnded: { state.endMonitorBacklightDrag() },
                 onDiscreteCommit: { value in
                     state.setPictureSlider(
                         title: "背光",
@@ -149,8 +153,11 @@ struct AppMenuBarPanel: View {
                     range: 0...100,
                     value: state.builtinBrightness.map { Int(($0 * 100).rounded()) },
                     onLiveChange: { value in
-                        state.setBuiltinBrightness(Double(value) / 100, animated: false)
+                        state.setBuiltinBrightness(Double(value) / 100, animated: false, live: true)
                     },
+                    liveThrottleInterval: 0.04,
+                    onEditingBegan: { state.beginBuiltinBrightnessDrag() },
+                    onEditingEnded: { state.endBuiltinBrightnessDrag() },
                     onDiscreteCommit: { value in
                         state.setBuiltinBrightness(Double(value) / 100, animated: true)
                     }
@@ -336,16 +343,14 @@ struct AppMenuBarPanel: View {
     }
 
     private var statusLine: String {
-        if case .connecting = state.connectionStatus { return "连接中…" }
-        guard state.isConnected else { return "未连接" }
-        guard state.monitorControlAllowed else { return "已连接 · 显示器未连接到本机" }
-        return "已连接"
+        switch state.connectionStatus {
+        case .connecting: return "连接中…"
+        case .connected: return "已连接"
+        case .disconnected: return "未连接"
+        }
     }
 
     private var statusLevel: AppStatusLevel {
-        if state.isConnected {
-            return state.monitorControlAllowed ? .success : .warning
-        }
         switch state.connectionStatus {
         case .connecting: return .warning
         case .connected: return .success
@@ -366,6 +371,9 @@ private struct StatusBarSlider: View {
     var isEnabled: Bool = true
     var unknownText: String = "正在读取…"
     var onLiveChange: ((Int) -> Void)? = nil
+    var liveThrottleInterval: TimeInterval = 0
+    var onEditingBegan: (() -> Void)? = nil
+    var onEditingEnded: (() -> Void)? = nil
     var onDiscreteCommit: ((Int) -> Void)? = nil
     let onCommit: (Int) -> Void
 
@@ -374,6 +382,7 @@ private struct StatusBarSlider: View {
     @State private var dragChangeCount = 0
     @State private var didLiveWrite = false
     @State private var lastLiveSent: Int?
+    @State private var lastLiveWriteAt = Date.distantPast
 
     private var displayedValue: Double? {
         editing ?? value.map(Double.init)
@@ -408,6 +417,13 @@ private struct StatusBarSlider: View {
                             guard dragChangeCount >= 2, let onLiveChange else { return }
                             let target = Int(newValue.rounded())
                             guard target != lastLiveSent else { return }
+                            if liveThrottleInterval > 0 {
+                                let now = Date()
+                                guard now.timeIntervalSince(lastLiveWriteAt) >= liveThrottleInterval else {
+                                    return
+                                }
+                                lastLiveWriteAt = now
+                            }
                             didLiveWrite = true
                             lastLiveSent = target
                             onLiveChange(target)
@@ -420,15 +436,21 @@ private struct StatusBarSlider: View {
                             dragChangeCount = 0
                             didLiveWrite = false
                             lastLiveSent = nil
+                            lastLiveWriteAt = .distantPast
+                            onEditingBegan?()
                         } else {
                             if let editing {
                                 let target = Int(editing.rounded())
+                                // 先结束拖动态，再提交最终值，避免提交快照被隔离。
+                                onEditingEnded?()
                                 let isDiscreteJump = !didLiveWrite && dragChangeCount <= 1
                                 if isDiscreteJump, let onDiscreteCommit {
                                     onDiscreteCommit(target)
                                 } else {
                                     onCommit(target)
                                 }
+                            } else {
+                                onEditingEnded?()
                             }
                             editing = nil
                             isDragging = false
@@ -455,5 +477,11 @@ private struct StatusBarSlider: View {
                 .frame(width: 36, alignment: .trailing)
         }
         .opacity(isEnabled || value == nil ? 1 : 0.55)
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+                onEditingEnded?()
+            }
+        }
     }
 }

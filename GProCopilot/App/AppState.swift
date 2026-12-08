@@ -25,6 +25,8 @@ final class AppState: ObservableObject {
     // MARK: - 响应式状态
 
     @Published private(set) var snapshot: MonitorSnapshot = .empty
+    /// 首个管线快照是否已应用；UI 测试据此等待订阅就绪，避免与乐观写入竞态。
+    private(set) var hasReceivedInitialSnapshot = false
     @Published private(set) var loadingPages: Set<String> = []
     private(set) var activeNativePage: NativePage = .overview
     @Published var requestedNativePage: NativePage?
@@ -55,6 +57,8 @@ final class AppState: ObservableObject {
     private var connectionGeneration: UInt64 = 0
     private var restoredConnectionGeneration: UInt64 = 0
     private var isConnectionInitializing = false
+    /// 外接背光拖动期间暂停把管线快照广播到整个视图树；滑块由本地 @State 驱动。
+    private var isMonitorBacklightDragging = false
     private var lastLoadedAt: [String: Date] = [:]
     private let now: () -> Date
     private var refreshGeneration: UInt64 = 0
@@ -102,11 +106,7 @@ final class AppState: ObservableObject {
             DisplayHDRProbe.targetExternalDisplayID(keywords: conn.autoMatchKeywords)
         }
 
-        let pipe = ControlPipeline(
-            session: activeSession,
-            isMonitorAttached: {
-                await MainActor.run { isMonitorAttached?() ?? conn.isMonitorAttachedToMac }
-            })
+        let pipe = ControlPipeline(session: activeSession)
         self.pipeline = pipe
 
         let bright = BrightnessSyncCoordinator(
@@ -202,7 +202,10 @@ final class AppState: ObservableObject {
         inputRules.snapshotProvider = { [weak self] in self?.snapshot ?? .empty }
         inputRules.canControlProvider = { [weak self] in
             guard let self else { return false }
-            return self.isConnected && self.monitorControlAllowed
+            return self.isConnected
+        }
+        inputRules.isTargetAttachedProvider = { [weak self] in
+            self?.isMonitorAttachedToMac ?? false
         }
         inputRules.isBrightnessSyncActiveProvider = { [weak self] in
             self?.brightness.isActive ?? false
@@ -341,7 +344,7 @@ final class AppState: ObservableObject {
               restoredConnectionGeneration != generation else { return }
         restoredConnectionGeneration = generation
 
-        guard restoreOnConnect, isConnected, isMonitorAttachedToMac,
+        guard restoreOnConnect, isConnected,
               let deviceId = currentDeviceId,
               let saved = deviceStateStore.load(deviceId: deviceId),
               !saved.isEmpty else { return }
@@ -363,7 +366,6 @@ final class AppState: ObservableObject {
         let plan = ConnectionRestorePlan.resolve(
             restoreOnConnect: restoreOnConnect,
             isConnected: isConnected,
-            isMonitorAttached: isMonitorAttachedToMac,
             saved: saved,
             current: currentState,
             brightnessSyncActive: brightness.isActive,
@@ -397,8 +399,9 @@ final class AppState: ObservableObject {
                 self?.connection.autoMatchKeywords.first ?? MonitorModelRegistry.edidProductName
             },
             canControlProvider: { [weak self] in
+                // 内建屏亮度跟随只在线缆挂载到本机时生效；纯网络控制不参与跟随。
                 guard let self else { return false }
-                return self.isConnected && self.monitorControlAllowed
+                return self.isConnected && self.isMonitorAttachedToMac
             },
             isPresetBusyProvider: { [weak self] in
                 guard let self else { return true }
@@ -421,7 +424,11 @@ final class AppState: ObservableObject {
             self.snapshotTask = Task { [weak self] in
                 for await snap in snapStream {
                     guard let self else { break }
-                    self.snapshot = snap
+                    // 拖动期间只更新本地滑块，避免每帧触发全树重绘。
+                    if !self.isMonitorBacklightDragging {
+                        self.snapshot = snap
+                    }
+                    self.hasReceivedInitialSnapshot = true
                     self.inputRules.observeConfirmedLightMode(await self.pipeline.confirmedLightMode)
                 }
             }
@@ -453,6 +460,7 @@ final class AppState: ObservableObject {
         case .log(let message):
             logger.log(message.hasPrefix("刷新 ") ? .warn : .error, module: "Control", message)
         case .deviceBacklightChanged(let value):
+            guard !isMonitorBacklightDragging else { break }
             brightness.recordUserBacklight(value, source: .remote)
         case .pictureEditedByUser:
             presets.scheduleAutosaveActiveProfile()
@@ -493,12 +501,15 @@ final class AppState: ObservableObject {
     var isMonitorAttachedToMac: Bool {
         attachmentOverride?() ?? connection.isMonitorAttachedToMac
     }
-    var monitorControlAllowed: Bool { isConnected && isMonitorAttachedToMac }
+    var monitorControlAllowed: Bool { isConnected }
     var activeMonitorModel: MonitorModel? {
         connection.activeMonitorModel.isIdentified ? connection.activeMonitorModel : nil
     }
     var monitorEDIDIdentifier: String? { connection.monitorEDIDIdentifier }
-    var displayName: String { connection.activeMonitorModel.displayName }
+    var displayName: String {
+        let model = connection.activeMonitorModel
+        return model.isIdentified ? model.displayName : "GPro Copilot"
+    }
     var monitorModelSubtitle: String { connection.activeMonitorModel.subtitle ?? "Monitor" }
 
     func discoverMonitors() {
@@ -515,6 +526,12 @@ final class AppState: ObservableObject {
 
     func forgetSavedMonitor() {
         Task { await connection.forgetSavedMonitor() }
+    }
+
+    var agentUninstallState: AgentUninstallState { connection.agentUninstallState }
+
+    func uninstallAgent() {
+        Task { await connection.uninstallAgent() }
     }
 
     // MARK: - 快照派生状态
@@ -683,7 +700,8 @@ final class AppState: ObservableObject {
     }
 
     func setPictureSlider(title: String, value: Int, jniKey: String?, settingsKeys: [String],
-                          rampDurationMs: Int? = nil, debounceMs: UInt64 = 40) {
+                          rampDurationMs: Int? = nil, debounceMs: UInt64 = 40,
+                          live: Bool = false) {
         let kind: PictureSliderKind
         switch settingsKeys.first {
         case "picture_backlight", "xiaomi_picture_backlight": kind = .backlight
@@ -695,20 +713,35 @@ final class AppState: ObservableObject {
         default: return
         }
         let clamped = min(max(value, kind.range.lowerBound), kind.range.upperBound)
-        applyOptimisticSnapshot { $0[kind.field] = .int(clamped) }
-        if kind == .backlight {
-            brightness.recordUserBacklight(clamped, source: .user)
+        if !live {
+            applyOptimisticSnapshot { $0[kind.field] = .int(clamped) }
+            if kind == .backlight {
+                brightness.recordUserBacklight(clamped, source: .user)
+            }
         }
         Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.pipeline.setSlider(kind, value: clamped,
                                                   rampDurationMs: rampDurationMs,
-                                                  debounceMs: debounceMs)
+                                                  debounceMs: debounceMs,
+                                                  notifySnapshot: !live)
             } catch {
-                self.snapshot = await self.pipeline.snapshot
+                // 拖动中的失败先不打断本地跟手；松手后的失败再回读权威快照。
+                if !live || !self.isMonitorBacklightDragging {
+                    self.snapshot = await self.pipeline.snapshot
+                }
             }
         }
+    }
+
+    /// 外接背光拖动生命周期：期间暂停全局快照广播，仅由滑块本地状态驱动。
+    func beginMonitorBacklightDrag() {
+        isMonitorBacklightDragging = true
+    }
+
+    func endMonitorBacklightDrag() {
+        isMonitorBacklightDragging = false
     }
 
     func setColorGain(title: String, settingsKey: String, jniKey: String, value: Int) {
@@ -988,8 +1021,17 @@ final class AppState: ObservableObject {
     }
     var builtinBrightness: Double? { brightness.builtinBrightness }
     var builtinBrightnessAvailable: Bool { brightness.isBuiltinAvailable }
-    func setBuiltinBrightness(_ value: Double, animated: Bool = false) {
-        brightness.setBuiltinBrightness(value, animated: animated)
+    func setBuiltinBrightness(_ value: Double, animated: Bool = false, live: Bool = false) {
+        brightness.setBuiltinBrightness(value, animated: animated, publish: !live)
+    }
+
+    /// 内建屏亮度拖动生命周期：期间抑制系统亮度通知与 @Published 刷新。
+    func beginBuiltinBrightnessDrag() {
+        brightness.beginBuiltinBrightnessDrag()
+    }
+
+    func endBuiltinBrightnessDrag() {
+        brightness.endBuiltinBrightnessDrag()
     }
 
     // MARK: - 快捷键、媒体键与联动记忆（转发至 InputAndRulesCoordinator）

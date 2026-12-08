@@ -141,7 +141,6 @@ enum SoundDapKind: Int, CaseIterable, Sendable {
 /// 统一控制管线的拒绝/失败原因。
 enum ControlError: Error, LocalizedError, Equatable {
     case notConnected
-    case monitorNotAttached
     case presetExclusive
     case unknownInputSource
     case writeFailed(String)
@@ -149,7 +148,6 @@ enum ControlError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .notConnected: return "显示器未连接"
-        case .monitorNotAttached: return "显示器未连接到这台 Mac，已跳过写入"
         case .presetExclusive: return "预设切换进行中"
         case .unknownInputSource: return "无法确定当前输入源"
         case .writeFailed(let msg): return msg
@@ -170,7 +168,6 @@ enum PipelineEvent: Equatable, Sendable {
 /// 字段版本号用于丢弃过期回读，并将失败回滚限定到未被后续写入更新的字段。
 actor ControlPipeline {
     let session: MonitorSessionProtocol
-    private let isMonitorAttached: @Sendable () async -> Bool
 
     private var _snapshot = MonitorSnapshot.empty
     private var fieldVersions: [MonitorField: UInt64] = [:]
@@ -196,15 +193,18 @@ actor ControlPipeline {
     private var _confirmedControlState = SavedDeviceControlState()
     private var lightWriteInProgress = false
     private var lightWriteWaiters: [CheckedContinuation<Void, Never>] = []
+    /// 最近一次背光写入完成时间；用于丢弃松手后迟到的设备广播回声。
+    private var lastBacklightWriteAt: Date?
+    private let backlightEchoCooldown: TimeInterval
 
     private var snapshotSubscribers: [UUID: AsyncStream<MonitorSnapshot>.Continuation] = [:]
     private var eventSubscribers: [UUID: AsyncStream<PipelineEvent>.Continuation] = [:]
     private var confirmedStateSubscribers: [UUID: AsyncStream<SavedDeviceControlState>.Continuation] = [:]
 
     init(session: MonitorSessionProtocol,
-         isMonitorAttached: @escaping @Sendable () async -> Bool = { true }) {
+         backlightEchoCooldown: TimeInterval = 0.35) {
         self.session = session
-        self.isMonitorAttached = isMonitorAttached
+        self.backlightEchoCooldown = backlightEchoCooldown
     }
 
     deinit {
@@ -312,6 +312,7 @@ actor ControlPipeline {
                 fieldVersions.removeAll()
                 cancelAllCoalesced()
                 confirmedLightValues.removeAll()
+                lastBacklightWriteAt = nil
                 let previousConfirmed = _confirmedControlState
                 _confirmedControlState = SavedDeviceControlState()
                 emitConfirmedStateIfChanged(previousConfirmed)
@@ -324,14 +325,23 @@ actor ControlPipeline {
         case .deviceState(let deviceState, let source):
             let capturedVersions = fieldVersions
             let epoch = sessionEpoch
+            // 背光写入后短时间内（或 Agent 自身回声）不采纳广播值，
+            // 避免拖动中间态的迟到数据包把已确认的背光顶回旧值。
+            let backlightEchoSuppressed: Bool = {
+                if source == "agent" { return true }
+                guard let lastBacklightWriteAt else { return false }
+                return Date().timeIntervalSince(lastBacklightWriteAt) < backlightEchoCooldown
+            }()
             var updates: [MonitorField: MonitorValue] = [:]
             if let v = deviceState.volume { updates[.volume] = .int(v) }
             if let m = deviceState.muted { updates[.muted] = .bool(m) }
-            if let b = deviceState.backlight, (1...100).contains(b) {
+            if !backlightEchoSuppressed,
+               let b = deviceState.backlight, (1...100).contains(b) {
                 updates[.backlight] = .int(b)
             }
             applyReadback(updates, expectedVersions: capturedVersions, epoch: epoch)
-            if let b = deviceState.backlight, source == "device",
+            if !backlightEchoSuppressed,
+               let b = deviceState.backlight, source == "device",
                pendingWriteVersions[.backlight] == nil {
                 emit(.deviceBacklightChanged(b))
             }
@@ -340,12 +350,11 @@ actor ControlPipeline {
 
     // MARK: - 统一写闸门 & 版本号机制
 
+    /// 纯网络控制：只要 TCP 会话已连接就允许写入，不要求显示器通过线缆挂载到本机。
+    /// 线缆挂载状态仅用于内建屏亮度跟随、系统 HDR 与媒体键屏幕匹配。
     func validateWriteGate(bypassPresetLock: Bool = false) async throws {
         guard await session.state.isConnected else {
             throw ControlError.notConnected
-        }
-        guard await isMonitorAttached() else {
-            throw ControlError.monitorNotAttached
         }
         if isPresetExclusive && !bypassPresetLock {
             throw ControlError.presetExclusive
@@ -363,12 +372,12 @@ actor ControlPipeline {
         return (ver, previous)
     }
 
-    private func applyOptimistic(_ updates: [MonitorField: MonitorValue]) {
+    private func applyOptimistic(_ updates: [MonitorField: MonitorValue], notify: Bool = true) {
         let prev = _snapshot
         for (field, value) in updates {
             _snapshot[field] = value
         }
-        emitSnapshotIfChanged(prev)
+        if notify { emitSnapshotIfChanged(prev) }
     }
 
     private func rollback(_ previous: [MonitorField: MonitorValue?], version: UInt64) {
@@ -885,11 +894,12 @@ actor ControlPipeline {
     // MARK: - 背光与画面滑条（统一 Coalescing）
 
     func setBacklight(_ value: Int, rampDurationMs: Int? = nil, debounceMs: UInt64 = 0,
-                      userInitiated: Bool = true) async throws {
+                      userInitiated: Bool = true,
+                      notifySnapshot: Bool = true) async throws {
         try await validateWriteGate()
         let clamped = min(max(value, 1), 100)
         let (ver, prev) = beginCoalesced(key: .backlight, fields: [.backlight])
-        applyOptimistic([.backlight: .int(clamped)])
+        applyOptimistic([.backlight: .int(clamped)], notify: notifySnapshot)
 
         coalescedTasks[.backlight]?.cancel()
         if debounceMs == 0 {
@@ -919,6 +929,7 @@ actor ControlPipeline {
             } else {
                 _ = try await session.setBacklight(value)
             }
+            lastBacklightWriteAt = Date()
             if fieldVersions[.backlight] == version {
                 let previousConfirmed = _confirmedControlState
                 _confirmedControlState.backlight = value
@@ -933,17 +944,19 @@ actor ControlPipeline {
     }
 
     func setSlider(_ kind: PictureSliderKind, value: Int,
-                   rampDurationMs: Int? = nil, debounceMs: UInt64 = 0) async throws {
+                   rampDurationMs: Int? = nil, debounceMs: UInt64 = 0,
+                   notifySnapshot: Bool = true) async throws {
         if kind == .backlight {
             try await setBacklight(value, rampDurationMs: rampDurationMs,
-                                   debounceMs: debounceMs, userInitiated: true)
+                                   debounceMs: debounceMs, userInitiated: true,
+                                   notifySnapshot: notifySnapshot)
             return
         }
         try await validateWriteGate()
         let clamped = min(max(value, kind.range.lowerBound), kind.range.upperBound)
         let field = kind.field
         let (ver, prev) = beginCoalesced(key: field, fields: [field])
-        applyOptimistic([field: .int(clamped)])
+        applyOptimistic([field: .int(clamped)], notify: notifySnapshot)
 
         coalescedTasks[field]?.cancel()
         let task = Task { [weak self] in
