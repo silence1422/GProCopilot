@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct ControlSlider: View {
@@ -12,6 +13,11 @@ struct ControlSlider: View {
     var unknownText: String = "正在读取设备值…"
     /// 连续拖动过程中的直写回调；为 nil 时沿用松手提交语义。
     var onLiveChange: ((Int) -> Void)? = nil
+    /// 连续拖动直写的最小间隔；0 表示每次变化都直写。
+    var liveThrottleInterval: TimeInterval = 0
+    /// 拖动开始/结束通知；用于在拖动期间隔离全局状态广播。
+    var onEditingBegan: (() -> Void)? = nil
+    var onEditingEnded: (() -> Void)? = nil
     /// 单次点击滑条轨道产生的离散跳变回调；为 nil 时回退 `onCommit`。
     var onDiscreteCommit: ((Int) -> Void)? = nil
     let onCommit: (Int) -> Void
@@ -21,6 +27,7 @@ struct ControlSlider: View {
     @State private var dragChangeCount = 0
     @State private var didLiveWrite = false
     @State private var lastLiveSent: Int?
+    @State private var lastLiveWriteAt = Date.distantPast
     @State private var didSyncInitialValue = false
 
     init(
@@ -33,6 +40,9 @@ struct ControlSlider: View {
         isEnabled: Bool = true,
         unknownText: String = "正在读取设备值…",
         onLiveChange: ((Int) -> Void)? = nil,
+        liveThrottleInterval: TimeInterval = 0,
+        onEditingBegan: (() -> Void)? = nil,
+        onEditingEnded: (() -> Void)? = nil,
         onDiscreteCommit: ((Int) -> Void)? = nil,
         onCommit: @escaping (Int) -> Void
     ) {
@@ -45,6 +55,9 @@ struct ControlSlider: View {
         self.isEnabled = isEnabled
         self.unknownText = unknownText
         self.onLiveChange = onLiveChange
+        self.liveThrottleInterval = liveThrottleInterval
+        self.onEditingBegan = onEditingBegan
+        self.onEditingEnded = onEditingEnded
         self.onDiscreteCommit = onDiscreteCommit
         self.onCommit = onCommit
         self._sliderValue = State(initialValue: value.map(Double.init) ?? range.lowerBound)
@@ -92,9 +105,13 @@ struct ControlSlider: View {
                             dragChangeCount = 0
                             didLiveWrite = false
                             lastLiveSent = nil
+                            lastLiveWriteAt = .distantPast
+                            onEditingBegan?()
                         } else {
                             let target = Int(sliderValue.rounded())
                             sliderValue = Double(target)
+                            // 先结束拖动态，再提交最终值，确保提交时的全局快照更新不被隔离。
+                            onEditingEnded?()
                             let isDiscreteJump = !didLiveWrite && dragChangeCount <= 1
                             if isDiscreteJump, let onDiscreteCommit {
                                 onDiscreteCommit(target)
@@ -122,6 +139,13 @@ struct ControlSlider: View {
                     guard dragChangeCount >= 2, let onLiveChange else { return }
                     let target = Int(newValue.rounded())
                     guard target != lastLiveSent else { return }
+                    if liveThrottleInterval > 0 {
+                        let now = Date()
+                        guard now.timeIntervalSince(lastLiveWriteAt) >= liveThrottleInterval else {
+                            return
+                        }
+                        lastLiveWriteAt = now
+                    }
                     didLiveWrite = true
                     lastLiveSent = target
                     onLiveChange(target)
@@ -154,5 +178,12 @@ struct ControlSlider: View {
             }
         }
         .opacity(isEnabled || value == nil ? 1 : 0.55)
+        .onDisappear {
+            // 视图在拖动中消失（如菜单栏面板收起）时确保解除全局隔离。
+            if isDragging {
+                isDragging = false
+                onEditingEnded?()
+            }
+        }
     }
 }

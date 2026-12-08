@@ -977,4 +977,88 @@ final class ControlPipelineTests: XCTestCase {
         let unread = ControlOptionCatalog.resolvedOptions(ControlOptionCatalog.Color.gamut, selection: -1)
         XCTAssertEqual(unread.last, LabeledOption(label: "—", value: -1))
     }
+
+    // MARK: - 拖动直写与背光回声
+
+    func testLiveBacklightWriteSuppressesSnapshotBroadcast() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        let log = SnapshotLog()
+        let stream = await pipeline.subscribeSnapshots()
+        let consumer = Task { for await snap in stream { log.append(snap) } }
+        try await Task.sleep(for: .milliseconds(50))
+        let initialCount = log.values.count
+        XCTAssertGreaterThanOrEqual(initialCount, 1)
+
+        try await pipeline.setBacklight(60, debounceMs: 0, notifySnapshot: false)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(log.values.count, initialCount, "拖动直写不应广播快照")
+        let internalValue = await pipeline.snapshot.backlight
+        XCTAssertEqual(internalValue, 60, "管线内部仍应记录最新目标值")
+
+        try await pipeline.setBacklight(70, debounceMs: 0)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(log.values.last?.backlight, 70, "松手提交应广播最终快照")
+        consumer.cancel()
+    }
+
+    func testRecentBacklightWriteIgnoresLateDeviceEcho() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, backlightEchoCooldown: 0.35)
+        await pipeline.start()
+
+        try await pipeline.setBacklight(80, debounceMs: 0)
+        await session.emitDeviceState(MonitorDeviceState(volume: nil, muted: nil, backlight: 20))
+        try await Task.sleep(for: .milliseconds(60))
+
+        let value = await pipeline.snapshot.backlight
+        XCTAssertEqual(value, 80, "写后冷却期内不应被迟到的设备广播顶回")
+    }
+
+    func testAgentSourcedBacklightEchoIsIgnored() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, backlightEchoCooldown: 0)
+        await pipeline.start()
+
+        await session.emitDeviceState(MonitorDeviceState(volume: nil, muted: nil, backlight: 20),
+                                      source: "agent")
+        try await Task.sleep(for: .milliseconds(60))
+
+        let value = await pipeline.snapshot.backlight
+        XCTAssertNil(value, "Agent 自身回声不应写入背光状态")
+    }
+
+    func testBacklightEchoAppliesAfterCooldown() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, backlightEchoCooldown: 0)
+        await pipeline.start()
+
+        try await pipeline.setBacklight(80, debounceMs: 0)
+        await session.emitDeviceState(MonitorDeviceState(volume: nil, muted: nil, backlight: 20))
+        try await Task.sleep(for: .milliseconds(60))
+
+        let value = await pipeline.snapshot.backlight
+        XCTAssertEqual(value, 20, "冷却结束后应接受设备侧背光变化")
+    }
+}
+
+private final class SnapshotLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [MonitorSnapshot] = []
+
+    func append(_ snapshot: MonitorSnapshot) {
+        lock.lock()
+        items.append(snapshot)
+        lock.unlock()
+    }
+
+    var values: [MonitorSnapshot] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
 }

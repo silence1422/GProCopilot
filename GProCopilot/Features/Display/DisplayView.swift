@@ -136,9 +136,13 @@ struct DisplayView: View {
                             jniKey: "g_disp__disp_back_light",
                             settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
                             rampDurationMs: 0,
-                            debounceMs: 70
+                            debounceMs: 0,
+                            live: true
                         )
                     },
+                    liveThrottleInterval: 0.04,
+                    onEditingBegan: { state.beginMonitorBacklightDrag() },
+                    onEditingEnded: { state.endMonitorBacklightDrag() },
                     onDiscreteCommit: { value in
                         state.setPictureSlider(
                             title: "背光",

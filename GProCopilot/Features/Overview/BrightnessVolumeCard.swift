@@ -55,9 +55,13 @@ struct BrightnessVolumeCard: View {
                         jniKey: "g_disp__disp_back_light",
                         settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
                         rampDurationMs: 0,
-                        debounceMs: 70
+                        debounceMs: 0,
+                        live: true
                     )
                 },
+                liveThrottleInterval: 0.04,
+                onEditingBegan: { state.beginMonitorBacklightDrag() },
+                onEditingEnded: { state.endMonitorBacklightDrag() },
                 onDiscreteCommit: { value in
                     state.setPictureSlider(
                         title: "背光",
@@ -86,8 +90,11 @@ struct BrightnessVolumeCard: View {
                     range: 0...100,
                     value: state.builtinBrightness.map { Int(($0 * 100).rounded()) },
                     onLiveChange: { value in
-                        state.setBuiltinBrightness(Double(value) / 100, animated: false)
+                        state.setBuiltinBrightness(Double(value) / 100, animated: false, live: true)
                     },
+                    liveThrottleInterval: 0.04,
+                    onEditingBegan: { state.beginBuiltinBrightnessDrag() },
+                    onEditingEnded: { state.endBuiltinBrightnessDrag() },
                     onDiscreteCommit: { value in
                         state.setBuiltinBrightness(Double(value) / 100, animated: true)
                     }

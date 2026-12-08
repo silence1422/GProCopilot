@@ -504,4 +504,36 @@ final class AppStateTests: XCTestCase {
         state.setMonitorVolume(35)
         await eventually { await session.writes.contains("volume=35") }
     }
+
+    // MARK: - 背光拖动期间的状态隔离
+
+    func testLiveBacklightDragDoesNotUpdateSnapshotUntilCommit() async {
+        let suite = "AppStateTests.LiveDrag.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+
+        state.beginMonitorBacklightDrag()
+        state.setPictureSlider(
+            title: "背光", value: 55,
+            jniKey: "g_disp__disp_back_light",
+            settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
+            rampDurationMs: 0, debounceMs: 0, live: true)
+        await eventually { await session.writes.contains("backlight=55") }
+        XCTAssertNil(state.snapshot.backlight,
+                     "拖动直写期间不应广播全局快照")
+
+        state.endMonitorBacklightDrag()
+        state.setPictureSlider(
+            title: "背光", value: 55,
+            jniKey: "g_disp__disp_back_light",
+            settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
+            rampDurationMs: 0, debounceMs: 0)
+        XCTAssertEqual(state.snapshot.backlight, 55,
+                       "松手提交时应立即更新全局快照")
+    }
 }
