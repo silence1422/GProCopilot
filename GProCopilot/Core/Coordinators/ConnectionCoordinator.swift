@@ -465,7 +465,7 @@ final class ConnectionCoordinator: ObservableObject {
         setupMessage = "正在卸载显示器端 Agent..."
         agentUninstallState = .running
 
-        let package = saved.packageName ?? AgentIdentity.package
+        let package = saved.packageName.isEmpty ? AgentIdentity.package : saved.packageName
         let handler = uninstallHandler
         let result = await Task.detached(priority: .userInitiated) {
             handler(saved.host, package)

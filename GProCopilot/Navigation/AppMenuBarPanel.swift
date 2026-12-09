@@ -1,24 +1,21 @@
 import AppKit
 import SwiftUI
 
-/// 菜单栏控制面板，提供设备状态、亮度、音量、信号源与窗口操作。
+/// 菜单栏快捷控制；设备操作继续统一经过 AppState → ControlPipeline。
 struct AppMenuBarPanel: View {
-    @EnvironmentObject private var state: AppState
-    /// 面板由非激活 `NSPanel` 托管，不在场景树里，拿不到 `openWindow`；
-    /// 由 `StatusBarController` 注入「打开主窗口」的实现。
-    let onOpenMainWindow: () -> Void
-    /// 只看已确认的设备输入源；切换完成前不把目标源标成已选。
-    @State private var selectedSourceValue: Int?
-    @State private var hoveredSourceValue: Int?
+    static let width: CGFloat = 340
+    static let cornerRadius: CGFloat = 16
 
-    init(onOpenMainWindow: @escaping () -> Void) {
-        self.onOpenMainWindow = onOpenMainWindow
-    }
+    @EnvironmentObject private var state: AppState
+    @Environment(\.colorScheme) private var colorScheme
+    /// 非激活 NSPanel 不在场景树中，由 StatusBarController 注入窗口操作。
+    let onOpenMainWindow: () -> Void
+    /// 切源完成前不把目标源标成已选。
+    @State private var selectedSourceValue: Int?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.sm) {
+        VStack(alignment: .leading, spacing: 7) {
             header
-
             if state.isConnected {
                 brightnessSection
                 volumeSection
@@ -26,129 +23,104 @@ struct AppMenuBarPanel: View {
             } else {
                 disconnectedPrompt
             }
-
             footer
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
-        .frame(width: 332)
+        .padding(11)
+        .frame(width: Self.width)
         .onAppear {
             state.menuBarPanelVisible = true
             syncSelectedSource()
-            if state.isConnected {
-                state.refreshPage("overview")
-                state.refreshMonitorVolume()
-            }
+            refreshControls()
         }
         .onDisappear { state.menuBarPanelVisible = false }
-        // 切换完成后才从设备状态同步选中项；失败时同步回原值。
+        .onChange(of: state.isConnected) {
+            syncSelectedSource()
+            refreshControls()
+        }
         .onChange(of: state.isSwitchingSource) { syncSelectedSource() }
-        .onChange(of: state.activeSource) { syncSelectedSource() }
-        .onChange(of: state.snapshot.inputSource) {
-            syncSelectedSource()
-        }
-        .onChange(of: state.snapshot.isDesktopSource) {
-            syncSelectedSource()
-        }
+        .onChange(of: state.snapshot.inputSource) { syncSelectedSource() }
+        .onChange(of: state.snapshot.isDesktopSource) { syncSelectedSource() }
     }
 
     // MARK: - Header
 
     private var header: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(AppColors.accent.opacity(0.12))
-                Image(systemName: "display")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(AppColors.accent)
-            }
-            .frame(width: 28, height: 28)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(state.displayName)
-                    .font(.system(size: 13, weight: .semibold))
+        HStack(spacing: AppSpacing.xs) {
+            displayIcon(size: 32, highlighted: state.isConnected)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(state.isConnected ? state.displayName : "GPro Copilot")
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(AppColors.primaryText)
                     .lineLimit(1)
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(statusLevel.color)
-                        .frame(width: 5, height: 5)
-                    Text(statusLine)
-                        .font(AppTypography.helper)
-                        .foregroundStyle(AppColors.secondaryText)
-                        .lineLimit(1)
+                    .help(state.isConnected ? state.displayName : "GPro Copilot")
+                if state.isConnected {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(AppColors.success)
+                            .frame(width: 5.5, height: 5.5)
+                            .accessibilityHidden(true)
+                        Text(state.activeSource == "未知" ? "已连接" : "已连接 · \(state.activeSource)")
+                            .font(AppTypography.helper)
+                            .foregroundStyle(AppColors.secondaryText)
+                            .lineLimit(1)
+                    }
                 }
             }
-
             Spacer(minLength: 0)
+            Menu {
+                if state.isConnected {
+                    Button("重新连接", systemImage: "arrow.clockwise") { state.restoreSavedMonitor() }
+                        .disabled(state.savedMonitor == nil || isConnecting)
+                }
+                Button("打开设备设置", systemImage: "gearshape") { openDeviceSettings() }
+                Divider()
+                Button("退出 GPro Copilot", systemImage: "power") { NSApp.terminate(nil) }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(AppColors.secondaryText)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("更多操作")
+            .help("更多操作")
         }
+        .frame(minHeight: 32)
     }
 
     // MARK: - Brightness
 
     private var brightnessSection: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.xs) {
-            HStack(spacing: AppSpacing.xs) {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
                 sectionLabel("亮度")
                 Spacer(minLength: AppSpacing.xs)
-                Picker("", selection: $state.brightnessSyncEnabled) {
-                    Text("跟随").tag(true)
-                    Text("独立").tag(false)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 112)
-                .disabled(state.brightnessSync == nil || !state.monitorControlAllowed)
+                brightnessSyncToggle
             }
-
-            StatusBarSlider(
-                title: "显示器",
-                systemImage: "sun.max.fill",
+            CapsuleSlider(
+                title: "外接显示器亮度",
+                systemImage: "display",
                 range: 1...100,
                 value: state.monitorBrightnessValue,
                 isEnabled: state.monitorControlAllowed,
-                unknownText: state.isConnected ? "正在读取…" : "设备未连接",
                 onLiveChange: { value in
-                    state.setPictureSlider(
-                        title: "背光",
-                        value: value,
-                        jniKey: "g_disp__disp_back_light",
-                        settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
-                        rampDurationMs: 0,
-                        debounceMs: 0,
-                        live: true
-                    )
+                    setBacklight(value, rampDurationMs: 0, live: true)
                 },
                 liveThrottleInterval: 0.04,
                 onEditingBegan: { state.beginMonitorBacklightDrag() },
                 onEditingEnded: { state.endMonitorBacklightDrag() },
                 onDiscreteCommit: { value in
-                    state.setPictureSlider(
-                        title: "背光",
-                        value: value,
-                        jniKey: "g_disp__disp_back_light",
-                        settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
-                        rampDurationMs: 240,
-                        debounceMs: 0
-                    )
+                    setBacklight(value, rampDurationMs: 240)
                 }
             ) { value in
-                state.setPictureSlider(
-                    title: "背光",
-                    value: value,
-                    jniKey: "g_disp__disp_back_light",
-                    settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
-                    rampDurationMs: 0,
-                    debounceMs: 0
-                )
+                setBacklight(value, rampDurationMs: 0)
             }
-
             if state.builtinBrightnessAvailable {
-                StatusBarSlider(
-                    title: "内建屏",
+                CapsuleSlider(
+                    title: "内建屏亮度",
                     systemImage: "laptopcomputer",
                     range: 0...100,
                     value: state.builtinBrightness.map { Int(($0 * 100).rounded()) },
@@ -166,79 +138,108 @@ struct AppMenuBarPanel: View {
                 }
             }
         }
+        .modifier(MenuBarControlCard())
+    }
+
+    private var brightnessSyncToggle: some View {
+        HStack(spacing: 2) {
+            syncOption("跟随", enabled: true)
+            syncOption("独立", enabled: false)
+        }
+        .padding(2)
+        .background(MenuBarPalette.recessedControl(colorScheme), in: Capsule())
+        .disabled(state.brightnessSync == nil || !state.monitorControlAllowed)
+    }
+
+    private func syncOption(_ title: String, enabled: Bool) -> some View {
+        let selected = state.brightnessSyncEnabled == enabled
+        return Button { state.brightnessSyncEnabled = enabled } label: {
+            Text(title)
+                .font(AppTypography.helper)
+                .foregroundStyle(selected ? AppColors.primaryText : AppColors.secondaryText)
+                .frame(width: 40, height: 20)
+                .background(selected ? MenuBarPalette.selectedSegment(colorScheme) : .clear,
+                            in: Capsule())
+                .shadow(color: selected && colorScheme == .light
+                            ? Color.black.opacity(0.08) : .clear,
+                        radius: selected && colorScheme == .light ? 1 : 0,
+                        y: selected && colorScheme == .light ? 0.5 : 0)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("亮度\(title)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func setBacklight(_ value: Int, rampDurationMs: Int, live: Bool = false) {
+        state.setPictureSlider(
+            title: "背光", value: value, jniKey: "g_disp__disp_back_light",
+            settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
+            rampDurationMs: rampDurationMs, debounceMs: 0, live: live)
     }
 
     // MARK: - Volume
 
     private var volumeSection: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.xs) {
-            HStack(spacing: AppSpacing.xs) {
-                sectionLabel("音量")
-                Spacer(minLength: AppSpacing.xs)
-            }
-
-            StatusBarSlider(
-                title: "显示器",
-                systemImage: "speaker.wave.1",
+        VStack(alignment: .leading, spacing: 7) {
+            sectionLabel("音量")
+            CapsuleSlider(
+                title: "显示器音量",
+                systemImage: state.monitorMuted == true ? "speaker.slash.fill" : "speaker.wave.2.fill",
                 range: 0...100,
                 value: state.monitorVolume,
                 isEnabled: state.monitorControlAllowed,
-                unknownText: state.isConnected ? "正在读取…" : "设备未连接"
+                onIconTap: { state.setMonitorMuted(!(state.monitorMuted ?? false)) },
+                iconAccessibilityLabel: state.monitorMuted == true ? "取消静音" : "静音"
             ) { value in
                 state.setMonitorVolume(value)
             }
         }
+        .modifier(MenuBarControlCard())
     }
 
-    // MARK: - Input source
+    // MARK: - Source
 
-    /// 平铺四个输入源，选中态以设备回读为准。
     private var sourceSection: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.xs) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: AppSpacing.xs) {
-                sectionLabel(state.isDesktopSource ? "信号源 · 桌面" : "信号源")
-                Spacer(minLength: AppSpacing.xs)
-                if state.isSwitchingSource {
-                    ProgressView().controlSize(.small)
+                sectionLabel("信号源")
+                if state.isDesktopSource {
+                    Text("桌面")
+                        .font(AppTypography.helper)
+                        .foregroundStyle(AppColors.secondaryText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(AppColors.controlFillStrong, in: Capsule())
                 }
+                Spacer(minLength: 0)
+                if state.isSwitchingSource { ProgressView().controlSize(.small) }
             }
-
-            HStack(spacing: 2) {
+            HStack(spacing: 6) {
                 ForEach(menuBarSources) { option in
-                    let selected = option.value == selectedSourceValue
-                    Button {
-                        selectSource(option)
-                    } label: {
-                        Text(option.label)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(selected ? Color.white : AppColors.secondaryText)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 22)
-                            .contentShape(Rectangle())
-                            .background {
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(segmentFill(option: option, selected: selected))
-                            }
+                    let selected = !state.isDesktopSource && option.value == selectedSourceValue
+                    Button { selectSource(option) } label: {
+                        HStack(spacing: 4) {
+                            HardwarePortIcon(kind: portKind(for: option.value))
+                            Text(option.label)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(selected ? Color.white : AppColors.secondaryText)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 26)
+                        .background(selected ? AppColors.accent : MenuBarPalette.neutralSurface(colorScheme),
+                                    in: RoundedRectangle(cornerRadius: AppSpacing.chipCorner, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: AppSpacing.chipCorner))
                     }
                     .buttonStyle(.plain)
                     .disabled(state.isSwitchingSource || !state.canSwitchSource)
-                    .onHover { hovering in
-                        if hovering {
-                            hoveredSourceValue = option.value
-                        } else if hoveredSourceValue == option.value {
-                            hoveredSourceValue = nil
-                        }
-                    }
+                    .accessibilityLabel("切换到 \(option.label)")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            .padding(2)
-            .background {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(AppColors.controlFill)
-            }
             .opacity(state.canSwitchSource ? 1 : 0.55)
-
             if let error = state.sourceSwitchError {
                 Text(error)
                     .font(AppTypography.helper)
@@ -247,241 +248,190 @@ struct AppMenuBarPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .modifier(MenuBarControlCard())
     }
 
-    private func segmentFill(option: LabeledOption<Int>, selected: Bool) -> Color {
-        if selected { return AppColors.accent }
-        if hoveredSourceValue == option.value { return AppColors.controlFillStrong }
-        return .clear
-    }
-
-    private func selectSource(_ option: LabeledOption<Int>) {
-        guard option.value != selectedSourceValue,
-              !state.isSwitchingSource,
-              state.canSwitchSource else { return }
-        state.setSource(option.value)
-    }
-
-    /// 只在没有切换在途时读取设备当前值；未知就是 nil，不默认选中任何一项。
-    private func syncSelectedSource() {
-        guard !state.isSwitchingSource else { return }
-        selectedSourceValue = state.isDesktopSource
-            ? nil
-            : state.uiIntValue("mitv.tvplayer.hdmi.last.source")
+    private func portKind(for value: Int) -> HardwarePortShape.Kind {
+        switch value {
+        case 29: return .displayPort
+        case 30: return .usbC
+        default: return .hdmi
+        }
     }
 
     private var menuBarSources: [LabeledOption<Int>] {
-        Self.menuBarSourceOrder.compactMap { value in
+        [23, 24, 29, 30].compactMap { value in
             ControlOptionCatalog.Source.all.first { $0.value == value }
         }
     }
 
-    private static let menuBarSourceOrder = [23, 24, 29, 30]
+    private func selectSource(_ option: LabeledOption<Int>) {
+        guard option.value != selectedSourceValue || state.isDesktopSource,
+              !state.isSwitchingSource, state.canSwitchSource else { return }
+        state.setSource(option.value)
+    }
+
+    private func syncSelectedSource() {
+        guard !state.isSwitchingSource else { return }
+        selectedSourceValue = state.isDesktopSource ? nil : state.snapshot.inputSource
+    }
 
     // MARK: - Disconnected
 
-    private var disconnectedPrompt: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.xs) {
-            HStack(spacing: AppSpacing.xs) {
-                Image(systemName: "display.trianglebadge.exclamationmark")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(AppColors.warning)
-                Text("显示器未连接")
-                    .font(AppTypography.controlLabel)
-                    .foregroundStyle(AppColors.primaryText)
-            }
-            Text("打开主窗口的设置页面完成设备发现或恢复连接。")
-                .font(AppTypography.helper)
-                .foregroundStyle(AppColors.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-            Button("打开设备设置") {
-                state.navigate(to: .settings)
-                onOpenMainWindow()
-            }
-            .appButton(prominent: true)
-            .controlSize(.small)
-        }
+    private var isConnecting: Bool {
+        state.isMonitorSetupInProgress || state.connectionStatus == .connecting
     }
 
-    // MARK: - Footer
+    private var disconnectedPrompt: some View {
+        VStack(spacing: AppSpacing.xs) {
+            displayIcon(size: 44)
+            VStack(spacing: AppSpacing.xs) {
+                Text("显示器未连接")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(AppColors.primaryText)
+                Text(disconnectedSubtitle)
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.secondaryText)
+                    .lineLimit(2)
+                    .help(disconnectedSubtitle)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button {
+                if state.savedMonitor != nil { state.restoreSavedMonitor() }
+                else { openDeviceSettings() }
+            } label: {
+                HStack(spacing: AppSpacing.xs) {
+                    if isConnecting { ProgressView().controlSize(.small).tint(.white) }
+                    Text(connectionActionTitle)
+                        .font(AppTypography.controlLabel)
+                }
+                .padding(.horizontal, 18)
+                .frame(minWidth: 120, minHeight: 32)
+                .foregroundStyle(Color.white)
+                .background(AppColors.accent, in: RoundedRectangle(cornerRadius: AppSpacing.chipCorner))
+                .contentShape(RoundedRectangle(cornerRadius: AppSpacing.chipCorner))
+            }
+            .buttonStyle(MenuBarPrimaryButtonStyle())
+            .accessibilityLabel(connectionActionTitle)
+            .disabled(isConnecting)
+            if !isConnecting, let error = state.monitorSetupError {
+                Text(error)
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.error)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(error)
+                Button("打开设备设置") { openDeviceSettings() }
+                    .buttonStyle(.plain)
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.accent)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+        .modifier(MenuBarControlCard())
+    }
+
+    private var connectionActionTitle: String {
+        if isConnecting { return "正在连接…" }
+        return state.savedMonitor != nil ? "重新连接" : "打开设备设置"
+    }
+
+    private var disconnectedSubtitle: String {
+        guard let saved = state.savedMonitor else { return "连接显示器后，即可使用快捷控制功能" }
+        let name = saved.model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "上次连接：\(name.flatMap { $0.isEmpty ? nil : $0 } ?? saved.host)"
+    }
+
+    // MARK: - Footer / helpers
 
     private var footer: some View {
-        VStack(spacing: AppSpacing.xs) {
-            Divider().opacity(0.5)
-            HStack(spacing: AppSpacing.sm) {
-                Button {
-                    onOpenMainWindow()
-                } label: {
-                    Label("打开主窗口", systemImage: "macwindow")
-                }
-                .buttonStyle(.borderless)
-                .font(AppTypography.helper)
-                .foregroundStyle(AppColors.secondaryText)
-                .help("打开主窗口")
-
-                Spacer(minLength: 0)
-
-                Button {
-                    NSApp.terminate(nil)
-                } label: {
-                    Label("退出", systemImage: "power")
-                }
-                .buttonStyle(.borderless)
-                .font(AppTypography.helper)
-                .foregroundStyle(AppColors.secondaryText)
-                .help("退出 GPro Copilot")
+        Button(action: onOpenMainWindow) {
+            HStack(spacing: 6) {
+                Image(systemName: "switch.2")
+                    .font(.system(size: 12))
+                    .foregroundStyle(AppColors.secondaryText)
+                    .accessibilityHidden(true)
+                Text("打开主窗口")
+                    .font(AppTypography.helper)
             }
+            .foregroundStyle(AppColors.secondaryText)
+            .frame(maxWidth: .infinity)
+            .frame(height: 22)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("打开主窗口")
+        .help("打开主窗口")
     }
 
-    // MARK: - Helpers
+    private func displayIcon(size: CGFloat, highlighted: Bool = false) -> some View {
+        Image(systemName: "display")
+            .font(.system(size: size == 32 ? 16 : 21, weight: .medium))
+            .foregroundStyle(highlighted ? AppColors.accent : AppColors.secondaryText)
+            .frame(width: size, height: size)
+            .background(highlighted
+                            ? AppColors.accent.opacity(0.14)
+                            : MenuBarPalette.neutralSurface(colorScheme),
+                        in: RoundedRectangle(cornerRadius: AppSpacing.controlCorner, style: .continuous))
+            .accessibilityHidden(true)
+    }
 
     private func sectionLabel(_ text: String) -> some View {
         Text(text)
-            .font(AppTypography.sectionLabel)
-            .foregroundStyle(AppColors.tertiaryText)
+            .font(AppTypography.controlLabel)
+            .foregroundStyle(AppColors.primaryText)
     }
 
-    private var statusLine: String {
-        switch state.connectionStatus {
-        case .connecting: return "连接中…"
-        case .connected: return "已连接"
-        case .disconnected: return "未连接"
-        }
+    private func openDeviceSettings() {
+        state.navigate(to: .settings)
+        onOpenMainWindow()
     }
 
-    private var statusLevel: AppStatusLevel {
-        switch state.connectionStatus {
-        case .connecting: return .warning
-        case .connected: return .success
-        case .disconnected: return .neutral
-        }
+    private func refreshControls() {
+        guard state.isConnected else { return }
+        state.refreshPage("overview")
+        state.refreshMonitorVolume()
     }
-
 }
 
-/// 菜单栏用的单行滑条：图标 + 标签 + 滑条 + 数值。
-/// 支持拖动直写、离散点击与松手提交回调。
-private struct StatusBarSlider: View {
-    let title: String
-    let systemImage: String
-    let range: ClosedRange<Double>
-    let value: Int?
-    var unit: String = "%"
-    var isEnabled: Bool = true
-    var unknownText: String = "正在读取…"
-    var onLiveChange: ((Int) -> Void)? = nil
-    var liveThrottleInterval: TimeInterval = 0
-    var onEditingBegan: (() -> Void)? = nil
-    var onEditingEnded: (() -> Void)? = nil
-    var onDiscreteCommit: ((Int) -> Void)? = nil
-    let onCommit: (Int) -> Void
+/// 禁用重连时保留蓝底与白字对比，进度反馈不随原生 plain 样式一起褪色。
+private struct MenuBarPrimaryButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.8 : 1)
+    }
+}
 
-    @State private var editing: Double?
-    @State private var isDragging = false
-    @State private var dragChangeCount = 0
-    @State private var didLiveWrite = false
-    @State private var lastLiveSent: Int?
-    @State private var lastLiveWriteAt = Date.distantPast
+private struct MenuBarControlCard: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
 
-    private var displayedValue: Double? {
-        editing ?? value.map(Double.init)
+    func body(content: Content) -> some View {
+        content
+            .padding(9)
+            .background(MenuBarPalette.module(colorScheme),
+                        in: RoundedRectangle(cornerRadius: AppSpacing.controlCorner, style: .continuous))
+    }
+}
+
+/// 菜单栏局部色板；只服务本面板，不修改全局 AppColors / AppTypography / AppSpacing。
+private enum MenuBarPalette {
+    /// 半透明底随 `.popover` 毛玻璃透光，深色下明显亮于外层窗口。
+    static func module(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.78)
     }
 
-    private var displayedText: String {
-        guard let displayedValue else { return "—" }
-        return "\(Int(displayedValue.rounded()))\(unit)"
+    /// 下沉的分段控件轨道，与滑块凹槽同层。
+    static func recessedControl(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.black.opacity(0.28) : Color.black.opacity(0.09)
     }
 
-    var body: some View {
-        HStack(spacing: AppSpacing.xs) {
-            Image(systemName: systemImage)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(AppColors.secondaryText)
-                .frame(width: 16)
+    /// 中性选中态，避免与信号源的强调色竞争。
+    static func selectedSegment(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.22) : Color.white
+    }
 
-            Text(title)
-                .font(AppTypography.helper)
-                .foregroundStyle(AppColors.secondaryText)
-                .frame(width: 52, alignment: .leading)
-                .lineLimit(1)
-
-            if let value {
-                Slider(
-                    value: Binding(
-                        get: { editing ?? Double(value) },
-                        set: { newValue in
-                            editing = newValue
-                            guard isDragging else { return }
-                            dragChangeCount += 1
-                            guard dragChangeCount >= 2, let onLiveChange else { return }
-                            let target = Int(newValue.rounded())
-                            guard target != lastLiveSent else { return }
-                            if liveThrottleInterval > 0 {
-                                let now = Date()
-                                guard now.timeIntervalSince(lastLiveWriteAt) >= liveThrottleInterval else {
-                                    return
-                                }
-                                lastLiveWriteAt = now
-                            }
-                            didLiveWrite = true
-                            lastLiveSent = target
-                            onLiveChange(target)
-                        }
-                    ),
-                    in: range,
-                    onEditingChanged: { isEditing in
-                        if isEditing {
-                            isDragging = true
-                            dragChangeCount = 0
-                            didLiveWrite = false
-                            lastLiveSent = nil
-                            lastLiveWriteAt = .distantPast
-                            onEditingBegan?()
-                        } else {
-                            if let editing {
-                                let target = Int(editing.rounded())
-                                // 先结束拖动态，再提交最终值，避免提交快照被隔离。
-                                onEditingEnded?()
-                                let isDiscreteJump = !didLiveWrite && dragChangeCount <= 1
-                                if isDiscreteJump, let onDiscreteCommit {
-                                    onDiscreteCommit(target)
-                                } else {
-                                    onCommit(target)
-                                }
-                            } else {
-                                onEditingEnded?()
-                            }
-                            editing = nil
-                            isDragging = false
-                            dragChangeCount = 0
-                            didLiveWrite = false
-                            lastLiveSent = nil
-                        }
-                    }
-                )
-                .controlSize(.small)
-                .tint(AppColors.accent)
-                .disabled(!isEnabled)
-                .accessibilityLabel(title)
-            } else {
-                Text(unknownText)
-                    .font(AppTypography.helper)
-                    .foregroundStyle(AppColors.tertiaryText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            Text(displayedText)
-                .font(AppTypography.controlValue)
-                .foregroundStyle(AppColors.secondaryText)
-                .frame(width: 36, alignment: .trailing)
-        }
-        .opacity(isEnabled || value == nil ? 1 : 0.55)
-        .onDisappear {
-            if isDragging {
-                isDragging = false
-                onEditingEnded?()
-            }
-        }
+    /// 未选中按钮与中性图标底板。
+    static func neutralSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
     }
 }

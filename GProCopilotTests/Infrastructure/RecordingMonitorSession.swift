@@ -22,6 +22,17 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
     private var holdVolume = false
     private var volumeWaiter: CheckedContinuation<Void, Error>?
     private var volumeObserver: CheckedContinuation<Void, Never>?
+    private var holdConnection = false
+    private var connectionWaiter: CheckedContinuation<Void, Error>?
+
+    func holdConnectionAttempts() { holdConnection = true }
+    func completeConnectionAttempt(fail: Bool = false) {
+        holdConnection = false
+        let waiter = connectionWaiter
+        connectionWaiter = nil
+        if fail { waiter?.resume(throwing: MonitorConnectionError("显示器暂时无法连接，请检查网络")) }
+        else { waiter?.resume() }
+    }
 
     func holdLightWrites() { holdLight = true }
     func releaseLightWrites() { holdLight = false; lightWaiter?.resume(); lightWaiter = nil }
@@ -55,7 +66,13 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
         }
     }
     private func remove(_ id: UUID) { subscribers[id] = nil }
-    func connect(to endpoint: AgentEndpoint, credentials: AgentCredentials) async throws -> MonitorCapabilities { setConnected(); return .full }
+    func connect(to endpoint: AgentEndpoint, credentials: AgentCredentials) async throws -> MonitorCapabilities {
+        if holdConnection {
+            try await withCheckedThrowingContinuation { connectionWaiter = $0 }
+        }
+        setConnected()
+        return .full
+    }
     func disconnect() async { setConnected(false) }
     func ping() async throws -> TimeInterval {
         return 0.012

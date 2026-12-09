@@ -72,11 +72,10 @@ final class StatusBarController: NSObject {
             .fixedSize(horizontal: false, vertical: true)
             .background {
                 PanelVisualEffectBackground()
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: AppMenuBarPanel.cornerRadius, style: .continuous))
             }
             .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(AppColors.cardStroke, lineWidth: 1)
+                PanelOutlineStyle()
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.height
@@ -85,8 +84,8 @@ final class StatusBarController: NSObject {
             }
         let hosting = NSHostingController(rootView: root)
         panel.contentViewController = hosting
-        let fitted = hosting.sizeThatFits(in: NSSize(width: 332, height: 2400))
-        positionPanel(size: NSSize(width: 332, height: ceil(fitted.height)))
+        let fitted = hosting.sizeThatFits(in: NSSize(width: AppMenuBarPanel.width, height: 2400))
+        positionPanel(size: NSSize(width: AppMenuBarPanel.width, height: ceil(fitted.height)))
         state.menuBarPanelVisible = true
         button.highlight(true)
         panel.makeKeyAndOrderFront(nil)
@@ -96,7 +95,7 @@ final class StatusBarController: NSObject {
     private func resizePanel(height: CGFloat) {
         guard let panel, panel.isVisible, height > 0,
               abs(panel.frame.height - ceil(height)) > 0.5 else { return }
-        positionPanel(size: NSSize(width: 332, height: ceil(height)))
+        positionPanel(size: NSSize(width: AppMenuBarPanel.width, height: ceil(height)))
     }
 
     private func positionPanel(size: NSSize) {
@@ -111,6 +110,8 @@ final class StatusBarController: NSObject {
 
     private func closePanel() {
         panel?.orderOut(nil)
+        // 销毁本次托管树，确保拖动中收起也执行滑块的 onDisappear 解除隔离。
+        panel?.contentViewController = nil
         state?.menuBarPanelVisible = false
         statusItem?.button?.highlight(false)
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
@@ -202,6 +203,19 @@ private final class StatusBarPanel: NSPanel {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         setAccessibilityLabel("GPro Copilot 控制面板")
+    }
+}
+
+/// 激活浮窗的锐利边缘；随 SwiftUI 外观在深浅色下切换。
+private struct PanelOutlineStyle: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: AppMenuBarPanel.cornerRadius, style: .continuous)
+            .strokeBorder(colorScheme == .dark
+                              ? Color.white.opacity(0.14)
+                              : Color.black.opacity(0.08),
+                          lineWidth: 0.75)
     }
 }
 
