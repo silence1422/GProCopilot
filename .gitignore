@@ -52,3 +52,6 @@ Resources/release_runtime/*
 .superpowers/
 *.orig
 *.rej
+
+# 本地设计、计划与过程文档
+docs/
