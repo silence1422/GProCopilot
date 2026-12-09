@@ -69,7 +69,7 @@ xcodebuild test -project GProCopilot.xcodeproj -scheme GProCopilot \
   -destination 'platform=macOS,arch=arm64'
 
 # 3. 可选：构建本地 Release DMG（输出至 .build/release/）
-./Scripts/release.sh 1.0.2
+./Scripts/release.sh 1.0.3
 
 ```
 
