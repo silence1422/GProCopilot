@@ -10,6 +10,13 @@ enum AgentUninstallState: Equatable {
     case failed(String)
 }
 
+/// 已保存显示器恢复的结果；只有会话连接失败才继续自动退避。
+enum SavedRestoreOutcome: Equatable {
+    case connected
+    case failed
+    case aborted
+}
+
 /// 负责显示器的发现、首次 ADB 配置与原生配对、日常无 ADB 重连、设备身份校验、
 /// EDID 机型档案绑定与本机挂载检测。
 @MainActor
@@ -358,8 +365,9 @@ final class ConnectionCoordinator: ObservableObject {
 
     // MARK: - 日常无 ADB 重连
 
-    func restoreSavedMonitor() async {
-        guard let saved = savedMonitor else { return }
+    @discardableResult
+    func restoreSavedMonitor() async -> SavedRestoreOutcome {
+        guard let saved = savedMonitor else { return .aborted }
         workflowGeneration &+= 1
         let gen = workflowGeneration
         agentUninstallState = .idle
@@ -380,39 +388,39 @@ final class ConnectionCoordinator: ObservableObject {
         } catch {
             setupError = "已保存的显示器地址无效"
             onLog?(.warn, "已保存的显示器地址无效")
-            return
+            return .aborted
         }
 
         guard let deviceId = saved.deviceId, !deviceId.isEmpty else {
             setupError = "缺少配对凭据，请重新配置显示器"
             onLog?(.warn, "缺少配对凭据，请重新配置显示器")
-            return
+            return .aborted
         }
         let credentials: AgentCredentials
         do {
             guard let loaded = try credentialsStore.load(deviceId: deviceId) else {
                 setupError = "缺少配对凭据，请重新配置显示器"
-            onLog?(.warn, "缺少配对凭据，请重新配置显示器")
-                return
+                onLog?(.warn, "缺少配对凭据，请重新配置显示器")
+                return .aborted
             }
             credentials = loaded
         } catch {
             setupError = "配对凭据已损坏，请重新配置显示器"
             onLog?(.error, "配对凭据已损坏，请重新配置显示器")
-            return
+            return .aborted
         }
 
         let caps: MonitorCapabilities
         do {
             caps = try await session.connect(to: endpoint, credentials: credentials)
         } catch {
-            guard workflowGeneration == gen else { return }
+            guard workflowGeneration == gen else { return .aborted }
             setupError = error.localizedDescription
             onLog?(.warn, "重连显示器失败：\(error.localizedDescription)")
-            return
+            return .failed
         }
 
-        guard workflowGeneration == gen else { return }
+        guard workflowGeneration == gen else { return .aborted }
         sessionState = .connected(endpoint, caps)
 
         candidates = []
@@ -423,6 +431,7 @@ final class ConnectionCoordinator: ObservableObject {
         onLog?(.info, "已重新连接显示器 \(saved.host)")
         cancelAutomaticReconnect()
         onConnected?()
+        return .connected
     }
 
     // MARK: - 忘记已保存显示器
@@ -516,8 +525,12 @@ final class ConnectionCoordinator: ObservableObject {
                   !self.isSetupInProgress else { return }
             self.isAttemptingAutomaticReconnect = true
             self.onLog?(.info, logMessage)
-            await self.restoreSavedMonitor()
+            let outcome = await self.restoreSavedMonitor()
             self.isAttemptingAutomaticReconnect = false
+            guard !Task.isCancelled else { return }
+            if outcome == .failed {
+                self.scheduleAutomaticReconnect()
+            }
         }
     }
 
@@ -568,10 +581,9 @@ final class ConnectionCoordinator: ObservableObject {
             refreshActiveMonitorProfileIfPossible()
         } else if case .failed = state,
                   savedMonitor != nil,
-                  isAttemptingAutomaticReconnect
-                    || (!isSetupInProgress && (wasConnected || reconnectAttempt > 0)) {
-            // 已建立的会话异常断开（或退避重连再次失败）时继续按上限重试；
-            // 用户手动配置/卸载期间产生的失败不自动重连。
+                  !isSetupInProgress,
+                  wasConnected {
+            // 已建立的会话异常断开时继续按上限重试；自动重连自身的失败由 restore 结果继续。
             scheduleAutomaticReconnect()
         }
         rebuildActiveMonitorProfileCache()

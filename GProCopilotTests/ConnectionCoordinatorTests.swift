@@ -26,8 +26,23 @@ final class ConnectionCoordinatorTests: XCTestCase {
         private(set) var connectCalls: [(AgentEndpoint, AgentCredentials)] = []
         private(set) var disconnectCount = 0
         private var continuations: [UUID: AsyncStream<MonitorSessionEvent>.Continuation] = [:]
+        private var holdsFailureEvents = false
+        private var pendingFailureStates: [MonitorSessionState] = []
 
         func setConnectError(_ error: Error?) { connectError = error }
+
+        func holdFailureEvents() { holdsFailureEvents = true }
+
+        func releasePendingFailureEvents() {
+            holdsFailureEvents = false
+            let states = pendingFailureStates
+            pendingFailureStates.removeAll()
+            for state in states {
+                for continuation in continuations.values {
+                    continuation.yield(.stateChanged(state))
+                }
+            }
+        }
 
         func subscribe() async -> AsyncStream<MonitorSessionEvent> {
             let id = UUID()
@@ -45,7 +60,14 @@ final class ConnectionCoordinatorTests: XCTestCase {
             connectCalls.append((endpoint, credentials))
             if let connectError {
                 state = .failed(connectError.localizedDescription)
-                for c in continuations.values { c.yield(.stateChanged(state)) }
+                let failedState = state
+                if holdsFailureEvents {
+                    pendingFailureStates.append(failedState)
+                } else {
+                    for continuation in continuations.values {
+                        continuation.yield(.stateChanged(failedState))
+                    }
+                }
                 throw connectError
             }
             state = .connected(endpoint, .full)
@@ -679,6 +701,34 @@ final class ConnectionCoordinatorTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(80))
         let calls = await session.connectCalls
         XCTAssertEqual(calls.count, 3)
+        XCTAssertFalse(coord.isConnected)
+    }
+
+    func testNetworkRestoreFailureContinuesBackoffWhenFailureEventArrivesLate() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        await session.setConnectError(MonitorSessionError.connectionFailed("still offline"))
+        await session.holdFailureEvents()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            networkReconnectDebounce: .zero,
+            reconnectBackoff: [.milliseconds(10), .milliseconds(20)])
+
+        await coord.start()
+        coord.handleNetworkPathUpdate(isSatisfied: true)
+
+        let attempted = await waitUntil { (await session.connectCalls.count) == 1 }
+        XCTAssertTrue(attempted)
+        let settled = await waitUntil { !coord.isSetupInProgress }
+        XCTAssertTrue(settled)
+        // 模拟 CI 上更常见的顺序：会话失败事件晚于 restore 返回。
+        await session.releasePendingFailureEvents()
+
+        let retried = await waitUntil { (await session.connectCalls.count) == 3 }
+        XCTAssertTrue(retried, "失败事件晚于 restore 返回时仍应继续退避重连")
         XCTAssertFalse(coord.isConnected)
     }
 
