@@ -1,6 +1,15 @@
-# GPro Copilot
+<p align="center">
+  <img src=".github/assets/AppIcon.png" width="112" height="112" alt="GPro Copilot" />
+</p>
 
-专为 **Redmi G Pro 27U 2026** 打造的原生 macOS 控制工具。用 SwiftUI 重写了整套显示器 OSD 体验，通过局域网直连设备端守护进程，把画质调节、音效均衡器、游戏准星、氛围灯和 Mac 亮度同步集中到了菜单栏与桌面端。
+<h1 align="center">GPro Copilot</h1>
+
+<p align="center">
+  为 <strong>Redmi G Pro 27U 2026</strong> 开发的原生 macOS 控制工具
+</p>
+
+
+用 SwiftUI 重写了整套显示器 OSD 体验，通过局域网直连设备端守护进程，把画质调节、音效均衡器、游戏准星、氛围灯和 Mac 亮度同步集中到了菜单栏与桌面端。
 
 > 个人开源项目，与 Redmi 官方无关。仅限在个人设备与可信局域网内使用。
 
@@ -18,7 +27,7 @@
 
 - **Mac**：Apple Silicon（M1 及以上），macOS 15.0 或更高版本。
 - **显示器**：Redmi G Pro 27U 2026（Android 14，固件 `1.0.1.33`）。本项目**仅在该型号与固件上完成实机测试**；其他型号、尺寸或固件版本均未经测试，不保证兼容或可用。
-- **网络**：Mac 与显示器处于同一局域网下（控制走局域网 TCP，与 DP / HDMI / USB-C 视频线独立）。
+- **网络**：Mac 与显示器处于同一局域网下。
 
 ## 安装与首次打开
 
@@ -31,7 +40,6 @@
 
 ```bash
 xattr -cr "/Applications/GPro Copilot.app"
-
 ```
 
 也可以在首次尝试打开被拦截后，前往 **系统设置 → 隐私与安全性** 底部点击 **「仍要打开」**。
@@ -69,8 +77,7 @@ xcodebuild test -project GProCopilot.xcodeproj -scheme GProCopilot \
   -destination 'platform=macOS,arch=arm64'
 
 # 3. 可选：构建本地 Release DMG（输出至 .build/release/）
-./Scripts/release.sh 1.0.3
-
+./Scripts/release.sh 1.0.4
 ```
 
 ## 仓库结构
@@ -80,6 +87,12 @@ xcodebuild test -project GProCopilot.xcodeproj -scheme GProCopilot \
 * `tools/device_agent/` — 显示器端 Android Agent 与 MTK JNI / HIDL 桥接源码
 * `Resources/release_runtime/` — 预签名正式版 Agent APK
 * `Scripts/` — 构建、签名校验与 DMG 打包脚本
+
+## 软件截图
+
+![GPro Copilot 浅色模式概览](.github/assets/overview_light.png)
+
+![GPro Copilot 深色模式概览](.github/assets/overview_dark.png)
 
 ## 致谢与许可
 

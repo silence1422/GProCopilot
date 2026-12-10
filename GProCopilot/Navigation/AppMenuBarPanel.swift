@@ -46,7 +46,7 @@ struct AppMenuBarPanel: View {
 
     private var header: some View {
         HStack(spacing: AppSpacing.xs) {
-            displayIcon(size: 32, highlighted: state.isConnected)
+            displayIcon(highlighted: state.isConnected)
             VStack(alignment: .leading, spacing: 3) {
                 Text(state.isConnected ? state.displayName : "GPro Copilot")
                     .font(.system(size: 14, weight: .semibold))
@@ -283,15 +283,15 @@ struct AppMenuBarPanel: View {
     }
 
     private var disconnectedPrompt: some View {
-        VStack(spacing: AppSpacing.xs) {
-            displayIcon(size: 44)
+        VStack(spacing: AppSpacing.sm) {
             VStack(spacing: AppSpacing.xs) {
                 Text("显示器未连接")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(AppColors.primaryText)
                 Text(disconnectedSubtitle)
                     .font(AppTypography.helper)
-                    .foregroundStyle(AppColors.secondaryText)
+                    .foregroundStyle(!isConnecting && state.monitorSetupError != nil
+                                     ? AppColors.error : AppColors.secondaryText)
                     .lineLimit(2)
                     .help(disconnectedSubtitle)
                     .fixedSize(horizontal: false, vertical: true)
@@ -314,21 +314,10 @@ struct AppMenuBarPanel: View {
             .buttonStyle(MenuBarPrimaryButtonStyle())
             .accessibilityLabel(connectionActionTitle)
             .disabled(isConnecting)
-            if !isConnecting, let error = state.monitorSetupError {
-                Text(error)
-                    .font(AppTypography.helper)
-                    .foregroundStyle(AppColors.error)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .help(error)
-                Button("打开设备设置") { openDeviceSettings() }
-                    .buttonStyle(.plain)
-                    .font(AppTypography.helper)
-                    .foregroundStyle(AppColors.accent)
-            }
         }
         .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
+        .padding(.vertical, AppSpacing.xs)
         .modifier(MenuBarControlCard())
     }
 
@@ -338,7 +327,13 @@ struct AppMenuBarPanel: View {
     }
 
     private var disconnectedSubtitle: String {
-        guard let saved = state.savedMonitor else { return "连接显示器后，即可使用快捷控制功能" }
+        Self.disconnectedSubtitle(savedMonitor: state.savedMonitor, error: state.monitorSetupError,
+                                  isConnecting: isConnecting)
+    }
+
+    static func disconnectedSubtitle(savedMonitor: SavedMonitor?, error: String?, isConnecting: Bool) -> String {
+        if !isConnecting, let error { return error }
+        guard let saved = savedMonitor else { return "连接显示器后，即可使用快捷控制功能" }
         let name = saved.model?.trimmingCharacters(in: .whitespacesAndNewlines)
         return "上次连接：\(name.flatMap { $0.isEmpty ? nil : $0 } ?? saved.host)"
     }
@@ -365,11 +360,11 @@ struct AppMenuBarPanel: View {
         .help("打开主窗口")
     }
 
-    private func displayIcon(size: CGFloat, highlighted: Bool = false) -> some View {
+    private func displayIcon(highlighted: Bool = false) -> some View {
         Image(systemName: "display")
-            .font(.system(size: size == 32 ? 16 : 21, weight: .medium))
+            .font(.system(size: 16, weight: .medium))
             .foregroundStyle(highlighted ? AppColors.accent : AppColors.secondaryText)
-            .frame(width: size, height: size)
+            .frame(width: 32, height: 32)
             .background(highlighted
                             ? AppColors.accent.opacity(0.14)
                             : MenuBarPalette.neutralSurface(colorScheme),
