@@ -26,11 +26,11 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
     private var connectionWaiter: CheckedContinuation<Void, Error>?
 
     func holdConnectionAttempts() { holdConnection = true }
-    func completeConnectionAttempt(fail: Bool = false) {
+    func completeConnectionAttempt(fail: Bool = false, message: String = "显示器暂时无法连接，请检查网络") {
         holdConnection = false
         let waiter = connectionWaiter
         connectionWaiter = nil
-        if fail { waiter?.resume(throwing: MonitorConnectionError("显示器暂时无法连接，请检查网络")) }
+        if fail { waiter?.resume(throwing: MonitorConnectionError(message)) }
         else { waiter?.resume() }
     }
 
