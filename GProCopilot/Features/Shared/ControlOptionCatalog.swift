@@ -78,6 +78,12 @@ enum ControlOptionCatalog {
             isHDR ? hdrModes : sdrModes
         }
 
+        /// 游戏子场景。值与 `GamePreset.rawValue` 一致（0…5），
+        /// 实际下发的 MTK 原始值由 `GamePreset.rawMTK(isHDR:)` 决定。
+        static let gamePresets: [LabeledOption<Int>] = GamePreset.allCases.map {
+            .init(label: $0.label, value: $0.rawValue)
+        }
+
         /// Redmi 场景模式（`PictureSettingsManager.getSceneMode` 域）的外接源中文名称。
         static let sceneLabels: [Int: String] = [
             0: "标准", 1: "用户", 2: "标准", 3: "电影", 4: "游戏",

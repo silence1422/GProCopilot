@@ -15,6 +15,8 @@ struct MonitorCapabilities: Equatable, Sendable {
     var soundEffect: Bool = false
     var usbCControl: Bool = false
     var systemSettings: Bool = false
+    /// 只读信号域探测（HDR / SDR）。旧 Agent 不支持时，跨域写回一律放弃。
+    var videoSignal: Bool = false
 
     static let none = MonitorCapabilities()
 
@@ -29,7 +31,8 @@ struct MonitorCapabilities: Equatable, Sendable {
         stateEvents: true,
         soundEffect: true,
         usbCControl: true,
-        systemSettings: true
+        systemSettings: true,
+        videoSignal: true
     )
 
     /// 缺失的字段按“支持”处理：旧 Agent 不应因为少了某个开关位而被禁用。
@@ -72,9 +75,18 @@ struct MonitorCapabilities: Equatable, Sendable {
             colorfulLed: flag("colorfulLed"),
             soundEffect: optionalFlag("soundEffect"),
             usbCControl: optionalFlag("usbCControl"),
-            systemSettings: optionalFlag("systemSettings")
+            systemSettings: optionalFlag("systemSettings"),
+            videoSignal: optionalFlag("videoSignal")
         )
     }
+}
+
+/// 输入信号的真实 HDR 域。由设备端 `MtkTvAVMode.getVideoInfoValue(HDR_EOTF_TYPE)` 读取，
+/// 与 `g_video__picture_mode` / `vid_hdr` 等“画面设置”键无关。
+struct VideoSignalInfo: Equatable, Sendable {
+    /// MTVDO `VIDEOINFO_HDR_TYPE_*` 枚举原值，0 = SDR（具体数值随平台）。
+    var hdrType: Int
+    var isHDR: Bool
 }
 
 /// Agent 返回或主动推送的轻量设备状态（音量/静音/背光）。
@@ -200,6 +212,8 @@ protocol MonitorSessionProtocol: Sendable {
     func setSetting(_ key: String, value: String, namespace: String) async throws
     func jniBatchGet(_ keys: [String]) async throws -> [String: String]
     func jniSet(_ key: String, value: Int, upd: Int) async throws
+    /// 只读查询当前输入信号真实的 HDR 域；旧 Agent 不支持时抛 unsupportedCapability。
+    func videoSignalInfo() async throws -> VideoSignalInfo
     func jniColorGains(red: Int, green: Int, blue: Int) async throws
     func jniHdrToneMapping(_ value: Int, upd: Int) async throws
     func setColorfulLed(mode: String, illumination: Int?, colorTemp: Int?, colorValue: Int?) async throws
@@ -213,6 +227,10 @@ protocol MonitorSessionProtocol: Sendable {
 extension MonitorSessionProtocol {
     func fetchState(includeDesktop: Bool) async throws -> MonitorDeviceState {
         try await fetchState()
+    }
+
+    func videoSignalInfo() async throws -> VideoSignalInfo {
+        throw MonitorSessionError.unsupportedCapability("video.info")
     }
 
     func getSettings(_ keys: [String], namespace: String) async throws -> [String: String] {
