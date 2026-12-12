@@ -14,6 +14,16 @@ struct OverviewView: View {
                 MonitorConnectionCard()
             }
 
+            if let error = state.pictureModeErrorMessage {
+                StatusBanner(
+                    title: "画面模式未生效",
+                    message: error,
+                    level: .warning,
+                    actionTitle: "关闭",
+                    action: state.dismissPictureModeError
+                )
+            }
+
             BrightnessVolumeCard()
 
             DisplayModeCard()

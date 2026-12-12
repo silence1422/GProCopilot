@@ -60,6 +60,59 @@ final class MonitorSessionTests: XCTestCase {
         try AgentEndpoint(host: "192.0.2.20", port: 39876)
     }
 
+    func testVideoSignalInfoParsesHDRTypeAndHonoursCapability() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { cmd, _ in
+            guard cmd == "video.info" else { return AgentCommandResult(body: [:]) }
+            return AgentCommandResult(body: ["hdrType": 5, "isHDR": true])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        let info = try await session.videoSignalInfo()
+        XCTAssertEqual(info.hdrType, 5)
+        XCTAssertTrue(info.isHDR)
+        XCTAssertEqual(mock.sentCommands.last?.0, "video.info")
+
+        let legacy = MockAgentClientSession()
+        legacy.serverCaps = ["versionCode": 10, "versionName": "1.9"]
+        let legacySession = MonitorSession(factory: MockFactory(legacy))
+        _ = try await legacySession.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        do {
+            _ = try await legacySession.videoSignalInfo()
+            XCTFail("旧 Agent 未声明 videoSignal 时必须报不支持")
+        } catch {
+            guard case MonitorSessionError.unsupportedCapability = error else {
+                return XCTFail("意外错误 \(error)")
+            }
+        }
+    }
+
+    func testFrontSightRefreshSendsFixedCommandAndHonoursCapability() async throws {
+        let mock = MockAgentClientSession()
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        try await session.frontSightRefresh()
+        XCTAssertEqual(mock.sentCommands.last?.0, "frontsight.refresh")
+        XCTAssertEqual(mock.sentCommands.last?.1.isEmpty, true, "命令不带任何参数")
+
+        let legacy = MockAgentClientSession()
+        legacy.serverCaps = ["versionCode": 12, "versionName": "2.0"]
+        let legacySession = MonitorSession(factory: MockFactory(legacy))
+        _ = try await legacySession.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        do {
+            try await legacySession.frontSightRefresh()
+            XCTFail("旧 Agent 未声明 frontSightRefresh 时必须报不支持")
+        } catch {
+            guard case MonitorSessionError.unsupportedCapability = error else {
+                return XCTFail("意外错误 \(error)")
+            }
+        }
+        XCTAssertFalse(legacy.sentCommands.contains { $0.0 == "frontsight.refresh" },
+                       "旧 Agent 不得收到未知命令")
+        XCTAssertTrue(MonitorCapabilities.parse(from: ["frontSightRefresh": 1]).frontSightRefresh)
+        XCTAssertFalse(MonitorCapabilities.parse(from: ["versionCode": 12]).frontSightRefresh)
+    }
+
     func testLightCommandEncodesOptionalParametersAndColdStartTimeout() async throws {
         let mock = MockAgentClientSession()
         let session = MonitorSession(factory: MockFactory(mock))
@@ -76,6 +129,58 @@ final class MonitorSessionTests: XCTestCase {
         XCTAssertEqual(solid["colorValue"] as? Int, 3)
         XCTAssertNil(solid["illumination"])
         XCTAssertNil(solid["colorTemp"])
+    }
+
+    func testJniSetRejectsNonZeroUnderlyingResultCode() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { cmd, _ in
+            cmd == "jni.set"
+                ? AgentCommandResult(body: ["raw": "-1", "transact": true])
+                : AgentCommandResult(body: [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        do {
+            try await session.jniSet("g_fusion_picture__hdmi_edid_version", value: 5, upd: 3)
+            XCTFail("底层返回 -1 时必须失败")
+        } catch let error as MonitorSessionError {
+            guard case .commandFailed(let message) = error else {
+                return XCTFail("意外的错误类型 \(error)")
+            }
+            XCTAssertTrue(message.contains("-1"), message)
+        }
+    }
+
+    func testJniSetRejectsNumericUnderlyingResultCode() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { cmd, _ in
+            cmd == "jni.set"
+                ? AgentCommandResult(body: ["raw": NSNumber(value: -3), "transact": true])
+                : AgentCommandResult(body: [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        do {
+            try await session.jniSet("g_video__freesync_switch", value: 3, upd: 3)
+            XCTFail("数字型非 0 raw 也必须失败")
+        } catch let error as MonitorSessionError {
+            guard case .commandFailed(let message) = error else {
+                return XCTFail("意外的错误类型 \(error)")
+            }
+            XCTAssertTrue(message.contains("-3"), message)
+        }
+    }
+
+    func testJniSetAcceptsZeroAndMissingResultCode() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { _, params in
+            // raw=0 与缺省 raw 都视为成功。
+            AgentCommandResult(body: params["value"] as? Int == 2 ? ["raw": "0"] : [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        try await session.jniSet("g_video__clr_temp", value: 2, upd: 3)
+        try await session.jniSet("g_video__clr_temp", value: 3, upd: 3)
     }
 
     func testLightTransactFalseThrowsDeviceNote() async throws {

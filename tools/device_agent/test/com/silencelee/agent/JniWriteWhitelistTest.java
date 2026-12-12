@@ -26,11 +26,18 @@ public final class JniWriteWhitelistTest {
         acceptsSet("g_fusion_picture__dp_edid_version", 2, 3);
         acceptsSet("g_fusion_picture__dp_edid_version", 3, 3);
         acceptsSet("g_fusion_picture__hdmi_edid_version", 1, 3);
+        acceptsSet("g_fusion_picture__hdmi_edid_version", 3, 3);
+        acceptsSet("g_fusion_picture__hdmi_edid_version", 5, 3);
         acceptsSet("g_fusion_picture__hdmi_edid_version", 6, 3);
         acceptsSet("g_video__dp_adaptive_sync", 0, 3);
         acceptsSet("g_video__dp_adaptive_sync", 1, 3);
         acceptsSet("g_video__freesync_switch", 0, 3);
+        acceptsSet("g_video__freesync_switch", 1, 3);
+        acceptsSet("g_video__freesync_switch", 2, 3);
         acceptsSet("g_video__freesync_switch", 3, 3);
+        for (int preset : new int[] {10, 16, 25, 26, 27, 28, 29, 64, 65, 66, 67, 68}) {
+            acceptsSet("g_video__preset_picture_mode", preset, 3);
+        }
         acceptsSet("g_video__vid_blue_light", 0, 3);
         acceptsSet("g_video__vid_blue_light", 100, 3);
         acceptsSet("g_disp__disp_gamma", 0, 3);
@@ -61,6 +68,7 @@ public final class JniWriteWhitelistTest {
         acceptsRead("g_disp__disp_gamma");
         acceptsRead("g_video__vid_gamma_mode");
         acceptsRead("g_video__picture_mode");
+        acceptsRead("g_video__preset_picture_mode");
         acceptsRead("g_video__vid_black_stretch");
         acceptsRead("g_fusion_picture__hdmi_rgb_range");
 
@@ -80,9 +88,14 @@ public final class JniWriteWhitelistTest {
         rejectsSet("g_fusion_picture__dp_edid_version", 1, 3);
         rejectsSet("g_fusion_picture__dp_edid_version", 4, 3);
         rejectsSet("g_fusion_picture__hdmi_edid_version", 2, 3);
-        rejectsSet("g_fusion_picture__hdmi_edid_version", 5, 3);
+        rejectsSet("g_fusion_picture__hdmi_edid_version", 4, 3);
+        rejectsSet("g_fusion_picture__hdmi_edid_version", 7, 3);
         rejectsSet("g_video__dp_adaptive_sync", 2, 3);
-        rejectsSet("g_video__freesync_switch", 1, 3);
+        rejectsSet("g_video__freesync_switch", 4, 3);
+        for (int preset : new int[] {0, 1, 9, 11, 14, 15, 17, 24, 30, 63, 69, 100}) {
+            rejectsSet("g_video__preset_picture_mode", preset, 3);
+        }
+        rejectsSet("g_video__preset_picture_mode", 64, 2);
         rejectsSet("g_video__clr_eye_protection_mode", 0, 3);
         rejectsSet("g_video__vid_blue_light", -1, 3);
         rejectsSet("g_video__vid_blue_light", 101, 3);

@@ -7,10 +7,10 @@
 
 > **注意**：本目录仅存放已签名的公开产物，**严禁将 `.p12` / `.keystore` 私钥或口令文件放入此目录**。
 
-## 当前产物：Agent 1.9（versionCode 11）
+## 当前产物：Agent 2.0（versionCode 12）
 
-- APK、`agent_version.txt` 与源码 `version.properties` 已对齐 **versionCode 11 / versionName 1.9**，包含双栈回环连接的 UID 校验修复。
-- 正式 APK SHA-256：`887ebc73a6cff19f863f5ef4a73157c7bebdf871768eaea346545e1452040636`。
+- APK、`agent_version.txt` 与源码 `version.properties` 已对齐 **versionCode 12 / versionName 2.0**，包含游戏子场景、HDMI/DP 组合 VRR 状态写入、只读 `video.info` 真实 HDR/SDR 信号域查询，以及 `frontsight.refresh` 准星刷新（仅向 `com.xiaomi.mitv.tvplayer` 发送固定定向广播，不触碰 `picture_mode`，切换准星不再黑屏）。
+- 正式 APK SHA-256：`80d44c4eb51a4ce203db21d0a651c40adb6f7c768fca2890b2bf47240317a76d`。
 - 已交付产物通过 `verify_agent.sh release Resources/release_runtime` 的签名、正式包名、版本与既有公开证书指纹校验；无正式私钥的本地构建与日常 CI 可直接使用本目录产物。
 
 ## 何时需要更新此目录

@@ -91,11 +91,6 @@ final class ProfileCoordinator: ObservableObject {
         return enabledCount == 0 ? "暂无启用的自动任务" : "已启用 \(enabledCount) 条自动任务"
     }
 
-    /// 仅在预设正在执行写入事务期间暂停智能记忆规则，应用完成后恢复正常工作。
-    var memoriesSuspendedByProfile: Bool {
-        isBusy
-    }
-
     // MARK: - 画质方案操作
 
     func createProfile(name: String) async {

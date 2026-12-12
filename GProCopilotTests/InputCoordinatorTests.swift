@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 @testable import GProCopilot
 
 @MainActor
-final class InputAndRulesCoordinatorTests: XCTestCase {
+final class InputCoordinatorTests: XCTestCase {
     private func defaults() -> UserDefaults {
         let name = "InputTests.\(UUID())"
         let value = UserDefaults(suiteName: name)!
@@ -15,7 +15,7 @@ final class InputAndRulesCoordinatorTests: XCTestCase {
         let pipeline = ControlPipeline(session: RecordingMonitorSession())
         let status = MediaKeyPermissionStatus(axTrusted: true, listenEventAccess: true,
                                               postEventAccess: false, canCreateEventTap: true)
-        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: defaults(),
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults(),
                                              permissionStatusProvider: { status })
         var messages: [String] = []
         coord.onLog = { _, message in messages.append(message) }
@@ -36,7 +36,7 @@ final class InputAndRulesCoordinatorTests: XCTestCase {
         let pipeline = ControlPipeline(session: RecordingMonitorSession())
         var status = MediaKeyPermissionStatus(axTrusted: true, listenEventAccess: true,
                                               postEventAccess: false, canCreateEventTap: true)
-        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: defaults(),
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults(),
                                              permissionStatusProvider: { status })
         var messages: [String] = []
         coord.onLog = { _, message in messages.append(message) }
@@ -72,7 +72,7 @@ final class InputAndRulesCoordinatorTests: XCTestCase {
         let d = defaults()
         let session = RecordingMonitorSession()
         let pipeline = ControlPipeline(session: session)
-        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: d)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: d)
         XCTAssertTrue(coord.customHotkeys.isEmpty)
         let a = ShortcutBinding(action: .localDimmingToggle, key: "F1")
         try coord.addCustomHotkey(a)
@@ -88,10 +88,10 @@ final class InputAndRulesCoordinatorTests: XCTestCase {
         var edited = a
         edited.action = .localDimmingCycle
         try coord.updateCustomHotkey(edited)
-        var restored = InputAndRulesCoordinator(pipeline: pipeline, defaults: d).customHotkeys
+        var restored = InputCoordinator(pipeline: pipeline, defaults: d).customHotkeys
         XCTAssertEqual(restored, [edited, b])
         coord.removeCustomHotkey(id: a.id)
-        restored = InputAndRulesCoordinator(pipeline: pipeline, defaults: d).customHotkeys
+        restored = InputCoordinator(pipeline: pipeline, defaults: d).customHotkeys
         XCTAssertEqual(restored, [b])
         XCTAssertNotNil(d.data(forKey: AppPreferenceKey.shortcuts))
     }
@@ -99,7 +99,7 @@ final class InputAndRulesCoordinatorTests: XCTestCase {
     func testRecordedKeyMergesIntoLatestActionAndPersists() throws {
         let d = defaults()
         let pipeline = ControlPipeline(session: RecordingMonitorSession())
-        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: d)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: d)
         let original = ShortcutBinding(action: .localDimmingToggle)
         try coord.addCustomHotkey(original)
         var edited = original
@@ -109,23 +109,23 @@ final class InputAndRulesCoordinatorTests: XCTestCase {
         try coord.recordCustomHotkey(id: original.id, modifier: "无", key: "F3")
         edited.key = "F3"
         XCTAssertEqual(coord.customHotkeys, [edited])
-        XCTAssertEqual(InputAndRulesCoordinator(pipeline: pipeline, defaults: d).customHotkeys, [edited])
+        XCTAssertEqual(InputCoordinator(pipeline: pipeline, defaults: d).customHotkeys, [edited])
     }
 
     func testMediaKeySwitchesPersistIndependentlyAndDropLegacySettings() {
         let d = defaults()
         let pipeline = ControlPipeline(session: RecordingMonitorSession())
-        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: d)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: d)
         XCTAssertFalse(coord.mediaBrightnessKeysEnabled)
         XCTAssertFalse(coord.mediaVolumeKeysEnabled)
 
         coord.mediaBrightnessKeysEnabled = true
-        var restored = InputAndRulesCoordinator(pipeline: pipeline, defaults: d)
+        var restored = InputCoordinator(pipeline: pipeline, defaults: d)
         XCTAssertTrue(restored.mediaBrightnessKeysEnabled)
         XCTAssertFalse(restored.mediaVolumeKeysEnabled)
 
         restored.mediaVolumeKeysEnabled = true
-        restored = InputAndRulesCoordinator(pipeline: pipeline, defaults: d)
+        restored = InputCoordinator(pipeline: pipeline, defaults: d)
         XCTAssertTrue(restored.mediaVolumeKeysEnabled)
 
         for legacy in ["media_brightness_step", "media_brightness_focus_only",
@@ -140,7 +140,7 @@ final class InputAndRulesCoordinatorTests: XCTestCase {
         let session = RecordingMonitorSession()
         await session.setConnected()
         let pipeline = ControlPipeline(session: session)
-        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: defaults())
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
         coord.canControlProvider = { true }
         coord.showHUD = { _, _ in }
         var snapshot = MonitorSnapshot.empty
@@ -161,7 +161,7 @@ final class InputAndRulesCoordinatorTests: XCTestCase {
         await session.setSettings(["atmosphere_light_switcher_pm2": "2", "picture_local_dimming": "1"])
         let pipeline = ControlPipeline(session: session)
         await pipeline.refresh(.light)
-        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: defaults())
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
         coord.canControlProvider = { true }
         var snapshot = MonitorSnapshot.empty
         snapshot.localDimming = 1; snapshot.lightMode = 2
@@ -184,7 +184,7 @@ final class InputAndRulesCoordinatorTests: XCTestCase {
         let session = RecordingMonitorSession()
         await session.setConnected()
         let pipeline = ControlPipeline(session: session)
-        let coord = InputAndRulesCoordinator(pipeline: pipeline, defaults: defaults())
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
         coord.showHUD = { _, _ in }
         var levels: [LogLevel] = []
         coord.onLog = { level, _ in levels.append(level) }
@@ -196,4 +196,5 @@ final class InputAndRulesCoordinatorTests: XCTestCase {
         await coord.triggerCustomHotkey(.localDimmingCycle)
         XCTAssertEqual(levels.last, .error)
     }
+
 }

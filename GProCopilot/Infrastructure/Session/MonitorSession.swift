@@ -238,12 +238,56 @@ actor MonitorSession: MonitorSessionProtocol {
         return Self.extractStringMap(body["values"] as? [String: Any] ?? [:])
     }
 
+    func videoSignalInfo() async throws -> VideoSignalInfo {
+        try requireCapability(\.videoSignal, name: "video.info")
+        let body = try await sendObject("video.info", params: [:], timeout: 5.0)
+        guard let number = body["hdrType"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            throw MonitorSessionError.commandFailed("video.info 缺少 hdrType")
+        }
+        let isHDR: Bool
+        if let flag = body["isHDR"] as? NSNumber {
+            isHDR = CFGetTypeID(flag) == CFBooleanGetTypeID() ? flag.boolValue : flag.intValue == 1
+        } else {
+            isHDR = number.intValue != 0
+        }
+        return VideoSignalInfo(hdrType: number.intValue, isHDR: isHDR)
+    }
+
+    func frontSightRefresh() async throws {
+        try requireCapability(\.frontSightRefresh, name: "frontsight.refresh")
+        _ = try await send("frontsight.refresh", params: [:], timeout: 5.0)
+    }
+
     func jniSet(_ key: String, value: Int, upd: Int = 3) async throws {
         try requireCapability(\.jniWrite, name: "jni.set")
-        _ = try await send(
+        let result = try await send(
             "jni.set",
             params: ["key": key, "value": value, "upd": upd],
             timeout: 12.0)
+        try Self.requireUnderlyingSuccess(result.body, command: "jni.set", key: key)
+    }
+
+    /// Agent 会把 MtkDaemon 的底层返回码放在 `raw` 里；非 0 说明固件拒绝写入。
+    private static func requireUnderlyingSuccess(_ body: [String: Any],
+                                                 command: String,
+                                                 key: String) throws {
+        let code: Int
+        if let number = body["raw"] as? NSNumber,
+           CFGetTypeID(number) != CFBooleanGetTypeID() {
+            code = number.intValue
+        } else if let text = body["raw"] as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "null", let parsed = Int(trimmed) else {
+                return
+            }
+            code = parsed
+        } else {
+            return
+        }
+        if code != 0 {
+            throw MonitorSessionError.commandFailed("设备拒绝写入 \(key)（\(command) 返回 \(code)）")
+        }
     }
 
     func jniColorGains(red: Int, green: Int, blue: Int) async throws {

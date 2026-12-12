@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 以三张卡片展示画质预设、定时任务与智能规则。
+/// 画质预设与定时任务以等宽双栏展示。
 struct AutomationView: View {
     @EnvironmentObject private var state: AppState
     @State private var presetEditor: ProfileNameRequest?
@@ -8,13 +8,12 @@ struct AutomationView: View {
 
     var body: some View {
         PageScrollView {
-            PageHeader(title: "自动化", subtitle: "画质预设、定时调度与智能联动")
+            PageHeader(title: "自动化", subtitle: "画质预设与定时调度")
 
-            presetsCard
             OverviewPair {
-                tasksCard
+                presetsCard
             } right: {
-                rulesCard
+                tasksCard
             }
         }
         .onAppear { state.checkAutomaticTasks() }
@@ -55,12 +54,4 @@ struct AutomationView: View {
         }
     }
 
-    private var rulesCard: some View {
-        GlassCard {
-            VStack(alignment: .leading, spacing: AppSpacing.md) {
-                CardHeader(title: "智能规则", systemImage: "brain.head.profile")
-                SmartRulesSection()
-            }
-        }
-    }
 }

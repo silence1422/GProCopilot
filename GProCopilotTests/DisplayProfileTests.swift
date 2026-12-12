@@ -14,6 +14,24 @@ final class DisplayProfileTests: XCTestCase {
         /// 模拟回读时某个字段不生效（例如 TvService 假成功）。
         var tamperReadbackKey: String?
         var tamperReadbackValue: String?
+        var signalInfo: VideoSignalInfo?
+        var signalChangeJniKey: String?
+        var signalAfterJni: VideoSignalInfo?
+        var signalOnSourceRead: VideoSignalInfo?
+
+        func changeSignal(afterJni key: String, to signal: VideoSignalInfo?) {
+            signalChangeJniKey = key
+            signalAfterJni = signal
+        }
+        func changeSignalOnSourceRead(to signal: VideoSignalInfo) { signalOnSourceRead = signal }
+        func setSignalInfo(_ value: VideoSignalInfo?) { signalInfo = value }
+
+        func videoSignalInfo() async throws -> VideoSignalInfo {
+            guard let signalInfo else {
+                throw MonitorSessionError.unsupportedCapability("video.info")
+            }
+            return signalInfo
+        }
 
         init(source: Int = 23) {
             self.settings = [
@@ -75,7 +93,10 @@ final class DisplayProfileTests: XCTestCase {
         func switchSource(_ input: Int) async throws {}
 
         func getSettings(_ keys: [String]) async throws -> [String: String] {
-            settings.filter { keys.contains($0.key) }
+            if keys.contains("mitv.tvplayer.hdmi.last.source"), let signalOnSourceRead {
+                signalInfo = signalOnSourceRead
+            }
+            return settings.filter { keys.contains($0.key) }
         }
 
         func setSetting(_ key: String, value: String) async throws {
@@ -94,6 +115,7 @@ final class DisplayProfileTests: XCTestCase {
         func jniSet(_ key: String, value: Int, upd: Int) async throws {
             commands.append("jni:\(key)=\(value):\(upd)")
             jni[key] = String(value)
+            if signalChangeJniKey == key { signalInfo = signalAfterJni }
         }
 
         func jniColorGains(red: Int, green: Int, blue: Int) async throws {
@@ -219,6 +241,94 @@ final class DisplayProfileTests: XCTestCase {
         XCTAssertTrue(failReport.failed.contains { $0.contains("精密控光") })
     }
 
+    /// 方案中的画面模式与当前信号域不一致时，必须拒绝整个应用流程。
+    func testApplyRejectsCrossDomainPictureMode() async throws {
+        let session = FakeProfileSession(source: 23)
+        await session.setSignalInfo(VideoSignalInfo(hdrType: 5, isHDR: true))
+        let target = sampleSettings(pictureMode: 4, backlight: 88, colorTemp: 8, freesync: true)
+
+        do {
+            _ = try await DisplayProfileApplier.apply(
+                target, to: session, includeBacklight: true, verifyDelay: .zero
+            )
+            XCTFail("HDR 信号下应用 SDR 方案必须被拒绝")
+        } catch let error as DisplayProfileError {
+            XCTAssertTrue(error.localizedDescription.contains("HDR"))
+        }
+        let commands = await session.commands
+        XCTAssertTrue(commands.isEmpty, "拒绝时不得下发任何硬件命令：\(commands)")
+    }
+
+    func testApplyAllowsMatchingSignalDomain() async throws {
+        let session = FakeProfileSession(source: 23)
+        await session.setSignalInfo(VideoSignalInfo(hdrType: 0, isHDR: false))
+        let target = sampleSettings(pictureMode: 4, backlight: 88, colorTemp: 8, freesync: true)
+
+        let report = try await DisplayProfileApplier.apply(
+            target, to: session, includeBacklight: true, verifyDelay: .zero
+        )
+        XCTAssertTrue(report.isSuccess, report.failed.joined(separator: "; "))
+    }
+
+    func testApplyStopsWhenFreesyncChangesSignalDomain() async throws {
+        let session = FakeProfileSession()
+        await session.setSignalInfo(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.changeSignal(afterJni: "g_video__freesync_switch",
+                                   to: VideoSignalInfo(hdrType: 0, isHDR: false))
+        let target = sampleSettings(pictureMode: 15, hdrToneMapping: 0, freesync: true)
+        do {
+            _ = try await DisplayProfileApplier.apply(target, to: session, includeBacklight: true,
+                                                      verifyDelay: .zero)
+            XCTFail("FreeSync 重协商已转 SDR，必须停止 HDR 方案")
+        } catch is DisplayProfileError {}
+        let commands = await session.commands
+        XCTAssertEqual(commands, ["jni:g_video__freesync_switch=3:3"],
+                       "不得继续下发旧域画面模式、镜像或色调映射")
+    }
+
+    func testApplyStopsBeforeMirrorWhenModeWriteChangesSignalDomain() async throws {
+        let session = FakeProfileSession()
+        await session.setSignalInfo(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.changeSignal(afterJni: "g_video__picture_mode",
+                                   to: VideoSignalInfo(hdrType: 0, isHDR: false))
+        let target = sampleSettings(pictureMode: 15, hdrToneMapping: 0, freesync: nil)
+        do {
+            _ = try await DisplayProfileApplier.apply(target, to: session, includeBacklight: true,
+                                                      verifyDelay: .zero)
+            XCTFail("JNI 返回时域已改变，不能继续旧域 Settings 镜像")
+        } catch is DisplayProfileError {}
+        let commands = await session.commands
+        XCTAssertEqual(commands, ["jni:g_video__picture_mode=16:3"])
+    }
+
+    func testApplyStopsWhenKnownSignalBecomesUnavailable() async throws {
+        let session = FakeProfileSession()
+        await session.setSignalInfo(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.changeSignal(afterJni: "g_video__freesync_switch", to: nil)
+        let target = sampleSettings(pictureMode: 15, hdrToneMapping: 0)
+        do {
+            _ = try await DisplayProfileApplier.apply(target, to: session, includeBacklight: true,
+                                                      verifyDelay: .zero)
+            XCTFail("真实域曾可用时，不得在重协商读失败后退回旧域猜测")
+        } catch is DisplayProfileError {}
+        let commands = await session.commands
+        XCTAssertEqual(commands, ["jni:g_video__freesync_switch=3:3"])
+    }
+
+    func testApplyRevalidatesSignalAfterSourceReadBeforeAnyWrite() async throws {
+        let session = FakeProfileSession()
+        await session.setSignalInfo(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.changeSignalOnSourceRead(to: VideoSignalInfo(hdrType: 0, isHDR: false))
+        let target = sampleSettings(pictureMode: 15, hdrToneMapping: 0)
+        do {
+            _ = try await DisplayProfileApplier.apply(target, to: session, includeBacklight: true,
+                                                      verifyDelay: .zero)
+            XCTFail("输入源读取期间域变化，写入前必须重新拒绝")
+        } catch is DisplayProfileError {}
+        let commands = await session.commands
+        XCTAssertTrue(commands.isEmpty)
+    }
+
     // MARK: - 协调器事务与离线静默跳过
 
     @MainActor
@@ -244,8 +354,6 @@ final class DisplayProfileTests: XCTestCase {
         await coordinator.applyProfile(id: id)
         XCTAssertNil(coordinator.profileError)
         XCTAssertEqual(coordinator.activeProfileID, id)
-        // 应用完成后，智能记忆规则不得被永久锁死
-        XCTAssertFalse(coordinator.memoriesSuspendedByProfile)
 
         // 连接断开时执行定时任务检查必须静默跳过，不产生错误
         await session.setState(.disconnected)
@@ -322,7 +430,6 @@ final class DisplayProfileTests: XCTestCase {
         // 先激活用户预设「日间」，进入「夜间」定时窗口后切到「夜间」，离开窗口后应切回「日间」
         await coordinator.applyProfile(id: dayID)
         XCTAssertEqual(coordinator.activeProfileID, dayID)
-        XCTAssertFalse(coordinator.memoriesSuspendedByProfile)
 
         coordinator.saveScheduleRule(ProfileScheduleRule(
             profileID: nightID,
@@ -337,7 +444,6 @@ final class DisplayProfileTests: XCTestCase {
         await coordinator.checkScheduleRules(at: outWindow)
         XCTAssertEqual(coordinator.activeProfileID, dayID)
         XCTAssertNil(coordinator.configuration.session)
-        XCTAssertFalse(coordinator.memoriesSuspendedByProfile)
     }
 
     @MainActor

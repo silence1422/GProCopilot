@@ -10,6 +10,10 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
     var stateReads = 0
     var failWrites = false
     var deviceState = MonitorDeviceState(volume: 40, muted: false, backlight: 60)
+    var jniValues: [String: String] = [:]
+    var applyJniWrites = true
+    func setJniValues(_ values: [String: String]) { jniValues = values }
+    func setApplyJniWrites(_ value: Bool) { applyJniWrites = value }
     var sound = SoundEffectState(activeModeId: 0, dapSurround: 0, dapDialogueEnhance: 0,
                                  dapBassEnhance: 0, eqLevels: [0, 0, 0, 0, 0], outputDevice: 0)
     func setSound(_ value: SoundEffectState) { sound = value }
@@ -50,9 +54,22 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
         else { waiter?.resume() }
     }
 
-    func setConnected(_ connected: Bool = true) {
-        state = connected ? .connected(try! AgentEndpoint(host: "127.0.0.1", port: 39877), .full) : .disconnected
+    func setConnected(_ connected: Bool = true,
+                      capabilities: MonitorCapabilities = .full) {
+        state = connected
+            ? .connected(try! AgentEndpoint(host: "127.0.0.1", port: 39877), capabilities)
+            : .disconnected
         for c in subscribers.values { c.yield(.stateChanged(state)) }
+    }
+    var videoSignalResponse: VideoSignalInfo?
+    var videoSignalCalls = 0
+    func setVideoSignal(_ value: VideoSignalInfo?) { videoSignalResponse = value }
+    func videoSignalInfo() async throws -> VideoSignalInfo {
+        videoSignalCalls += 1
+        guard let videoSignalResponse else {
+            throw MonitorSessionError.unsupportedCapability("video.info")
+        }
+        return videoSignalResponse
     }
     func setSettings(_ values: [String: String]) { settings = values }
     func setSystemSettings(_ values: [String: String]) { systemSettings = values }
@@ -103,8 +120,13 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
         return try await getSettings(keys)
     }
     func setSetting(_ key: String, value: String) async throws { try record("\(key)=\(value)"); settings[key] = value }
-    func jniBatchGet(_ keys: [String]) async throws -> [String: String] { [:] }
-    func jniSet(_ key: String, value: Int, upd: Int) async throws { try record("\(key)=\(value)") }
+    func jniBatchGet(_ keys: [String]) async throws -> [String: String] {
+        jniValues.filter { keys.contains($0.key) }
+    }
+    func jniSet(_ key: String, value: Int, upd: Int) async throws {
+        try record("\(key)=\(value)")
+        if applyJniWrites { jniValues[key] = String(value) }
+    }
     func jniColorGains(red: Int, green: Int, blue: Int) async throws {}
     func jniHdrToneMapping(_ value: Int, upd: Int) async throws {}
     func setColorfulLed(mode: String, illumination: Int?, colorTemp: Int?, colorValue: Int?) async throws {

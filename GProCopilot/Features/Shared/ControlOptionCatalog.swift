@@ -78,6 +78,12 @@ enum ControlOptionCatalog {
             isHDR ? hdrModes : sdrModes
         }
 
+        /// 游戏子场景。值与 `GamePreset.rawValue` 一致（0…5），
+        /// 实际下发的 MTK 原始值由 `GamePreset.rawMTK(isHDR:)` 决定。
+        static let gamePresets: [LabeledOption<Int>] = GamePreset.allCases.map {
+            .init(label: $0.label, value: $0.rawValue)
+        }
+
         /// Redmi 场景模式（`PictureSettingsManager.getSceneMode` 域）的外接源中文名称。
         static let sceneLabels: [Int: String] = [
             0: "标准", 1: "用户", 2: "标准", 3: "电影", 4: "游戏",
@@ -150,13 +156,14 @@ enum ControlOptionCatalog {
     // MARK: - 游戏辅助
 
     enum Game {
+        /// 显示器 OSD 的五款准星样式；名称与 `CrosshairStyleIcon` 的矢量图形一一对应。
         static let crosshair: [LabeledOption<Int>] = [
             .init(label: "关", value: 0),
-            .init(label: "1", value: 1),
-            .init(label: "2", value: 2),
-            .init(label: "3", value: 3),
-            .init(label: "4", value: 4),
-            .init(label: "5", value: 5),
+            .init(label: "准星一", value: 1),
+            .init(label: "准星二", value: 2),
+            .init(label: "准星三", value: 3),
+            .init(label: "准星四", value: 4),
+            .init(label: "准星五", value: 5),
         ]
 
         static let dynamicCrosshair: [LabeledOption<Int>] = [

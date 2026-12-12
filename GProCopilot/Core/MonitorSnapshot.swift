@@ -5,6 +5,7 @@ enum MonitorField: Hashable, CaseIterable, Sendable {
     // 画质
     case pictureMode
     case presetScenario
+    case gamePreset
     case backlight
     case brightness
     case contrast
@@ -60,6 +61,9 @@ enum MonitorField: Hashable, CaseIterable, Sendable {
     case usbPowerSupply
     case isDesktopSource
 
+    /// 输入信号真实 HDR 域（设备端 `video.info` 的 EOTF 读数）。
+    case signalIsHDR
+
     // 氛围灯（V3 light.set 写硬件，Settings 镜像用于 OSD 回读）
     case lightMode
     case lightIllumination
@@ -88,6 +92,8 @@ struct MonitorSnapshot: Equatable, Sendable {
     // 画质
     var pictureMode: Int?
     var presetScenario: Int?
+    /// 精确解码后的游戏子场景 MTK 原始值；非游戏预置态为 nil。
+    var gamePresetRaw: Int?
     var backlight: Int?
     var brightness: Int?
     var contrast: Int?
@@ -142,6 +148,8 @@ struct MonitorSnapshot: Equatable, Sendable {
     var usbCType: Int?
     var usbPowerSupply: Int?
     var isDesktopSource: Bool?
+    /// 输入信号真实 HDR 域。nil 表示旧 Agent 不支持或尚未回读。
+    var signalIsHDR: Bool?
 
     // 氛围灯
     var lightMode: Int?
@@ -154,14 +162,33 @@ struct MonitorSnapshot: Equatable, Sendable {
     // MARK: - 派生语义
 
     var isHDR: Bool {
+        // 真实信号域优先：主机切换 HDR 后 picture_mode 可能滞留旧值。
+        if let signalIsHDR { return signalIsHDR }
         guard let pictureMode else { return false }
         return MonitorHardwareSpec.isHDRPictureMode(pictureMode)
     }
 
     var isGameMode: Bool {
-        if let pictureMode, MonitorHardwareSpec.isGamePictureMode(pictureMode) { return true }
-        if let presetScenario, MonitorHardwareSpec.isGamePictureMode(presetScenario) { return true }
+        // pictureMode 已归一化为 UI 域，存在时以它为准；未知时才回退到 preset。
+        if let pictureMode {
+            return MonitorHardwareSpec.isGamePictureMode(pictureMode)
+        }
+        // presetScenario 保存的是 MTK 原始值（64…68 / 25…29），必须先归一化。
+        if let presetScenario,
+           MonitorHardwareSpec.isGamePictureMode(
+               MonitorHardwareSpec.uiPictureMode(fromMtk: presetScenario)) {
+            return true
+        }
         return false
+    }
+
+    /// 当前活跃的游戏子场景；只有在游戏态且回读到合法预置值时才返回。
+    var gamePreset: GamePreset? {
+        guard isGameMode else { return nil }
+        if let gamePresetRaw, let preset = GamePreset(rawMTK: gamePresetRaw) {
+            return preset
+        }
+        return presetScenario.flatMap { GamePreset(rawMTK: $0) }
     }
 
     var gameModeKnown: Bool {
@@ -186,6 +213,7 @@ struct MonitorSnapshot: Equatable, Sendable {
             switch field {
             case .pictureMode: return pictureMode.map(MonitorValue.int)
             case .presetScenario: return presetScenario.map(MonitorValue.int)
+            case .gamePreset: return gamePresetRaw.map(MonitorValue.int)
             case .backlight: return backlight.map(MonitorValue.int)
             case .brightness: return brightness.map(MonitorValue.int)
             case .contrast: return contrast.map(MonitorValue.int)
@@ -232,6 +260,7 @@ struct MonitorSnapshot: Equatable, Sendable {
             case .usbCType: return usbCType.map(MonitorValue.int)
             case .usbPowerSupply: return usbPowerSupply.map(MonitorValue.int)
             case .isDesktopSource: return isDesktopSource.map(MonitorValue.bool)
+            case .signalIsHDR: return signalIsHDR.map(MonitorValue.bool)
             case .lightMode: return lightMode.map(MonitorValue.int)
             case .lightIllumination: return lightIllumination.map(MonitorValue.int)
             case .lightColorTemp: return lightColorTemp.map(MonitorValue.int)
@@ -242,6 +271,7 @@ struct MonitorSnapshot: Equatable, Sendable {
             switch field {
             case .pictureMode: pictureMode = newValue?.intValue
             case .presetScenario: presetScenario = newValue?.intValue
+            case .gamePreset: gamePresetRaw = newValue?.intValue
             case .backlight: backlight = newValue?.intValue
             case .brightness: brightness = newValue?.intValue
             case .contrast: contrast = newValue?.intValue
@@ -288,6 +318,7 @@ struct MonitorSnapshot: Equatable, Sendable {
             case .usbCType: usbCType = newValue?.intValue
             case .usbPowerSupply: usbPowerSupply = newValue?.intValue
             case .isDesktopSource: isDesktopSource = newValue?.boolValue
+            case .signalIsHDR: signalIsHDR = newValue?.boolValue
             case .lightMode: lightMode = newValue?.intValue
             case .lightIllumination: lightIllumination = newValue?.intValue
             case .lightColorTemp: lightColorTemp = newValue?.intValue

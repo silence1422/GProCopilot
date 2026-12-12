@@ -24,7 +24,6 @@ struct GProCopilotApp: App {
 
     init() {
         UserDefaults.standard.register(defaults: [
-            AppPreferenceKey.crosshairGameOnly: true,
             AppPreferenceKey.restoreOnConnect: true,
         ])
         let screen = MainWindowGeometry.launchScreen

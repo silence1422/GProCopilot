@@ -16,7 +16,11 @@ enum MonitorCodec {
         if let v = parseInt(raw["picture_mode"]) {
             result[.pictureMode] = .int(MonitorHardwareSpec.uiPictureMode(fromMtk: v))
         }
-        if let v = parseInt(raw["picture_preset_scenario"]) { result[.presetScenario] = .int(v) }
+        if let v = parseInt(raw["picture_preset_scenario"]) {
+            result[.presetScenario] = .int(v)
+            // 非游戏值由 `GamePreset(rawMTK:)` 判空，这里必须无条件写入以清掉旧子场景。
+            result[.gamePreset] = .int(v)
+        }
         if let v = parseInt(raw["picture_backlight"]) ?? parseInt(raw["xiaomi_picture_backlight"]),
            (1...100).contains(v) {
             result[.backlight] = .int(v)
@@ -101,6 +105,10 @@ enum MonitorCodec {
         if let v = parseInt(raw["g_video__picture_mode"]) {
             result[.pictureMode] = .int(MonitorHardwareSpec.uiPictureMode(fromMtk: v))
         }
+        if let v = parseInt(raw["g_video__preset_picture_mode"]) {
+            result[.presetScenario] = .int(v)
+            result[.gamePreset] = .int(v)
+        }
         if let v = parseInt(raw["g_disp__disp_back_light"]), (1...100).contains(v) {
             result[.backlight] = .int(v)
         }
@@ -145,8 +153,8 @@ enum MonitorCodec {
             let sourceStr = String(source)
             if let key = MonitorInputPlan.mode320Key(source: sourceStr),
                let rawVal = parseInt(raw[key]),
-               let onVal = MonitorInputPlan.mode320Value(on: true, source: sourceStr) {
-                result[.mode320Hz] = .bool(rawVal == onVal)
+               let on = MonitorInputPlan.mode320IsOn(raw: rawVal, source: sourceStr) {
+                result[.mode320Hz] = .bool(on)
             }
             if let key = MonitorInputPlan.freesyncKey(source: sourceStr),
                let rawVal = parseInt(raw[key]),

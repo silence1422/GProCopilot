@@ -283,6 +283,13 @@ public final class MtkDaemon {
                     return response;
                 }
 
+                case "videoInfo": {
+                    int[] info = runSerial(() -> bridge.videoSignal());
+                    response.put("ok", true);
+                    response.put("raw", info[0] + ":" + info[1]);
+                    return response;
+                }
+
                 case "colorGains": {
                     int red = request.getInt("red");
                     int green = request.getInt("green");

@@ -324,6 +324,28 @@ enum DisplayProfileApplier {
         includeBacklight: Bool,
         verifyDelay: Duration = .milliseconds(1800)
     ) async throws -> ProfileApplyReport {
+        // 入口检查不能覆盖之后的 FreeSync 热插拔与跨 actor 等待。
+        // 每条命令前重新确认；一旦读到过真实域，后续查询失败也不能降级为旧域猜测。
+        let profileHDR = MonitorHardwareSpec.isHDRPictureMode(settings.pictureMode)
+        var requiresSignal = false
+        func validateSignalDomain() async throws {
+            try Task.checkCancellation()
+            let signal = try? await session.videoSignalInfo()
+            try Task.checkCancellation()
+            guard let signal else {
+                if requiresSignal {
+                    throw DisplayProfileError("无法确认当前 HDR / SDR 信号域，已停止应用")
+                }
+                return // 从不支持 video.info 的旧 Agent 保留原兼容路径。
+            }
+            requiresSignal = true
+            guard signal.isHDR == profileHDR else {
+                throw DisplayProfileError(
+                    "当前输入信号为 \(signal.isHDR ? "HDR" : "SDR")，"
+                    + "方案中的画面模式属于 \(profileHDR ? "HDR" : "SDR")，已停止应用")
+            }
+        }
+        try await validateSignalDomain()
         let rawSource = try await session.getSettings(MonitorHardwareSpec.sourceSettingsKeys)
         let source = try parseValidSource(from: rawSource)
         let plan = try buildPlan(for: settings, source: source, includeBacklight: includeBacklight)
@@ -331,6 +353,7 @@ enum DisplayProfileApplier {
         var report = ProfileApplyReport(skipped: plan.skipped)
         for step in plan.steps {
             for command in step.commands {
+                try await validateSignalDomain()
                 try await execute(command, on: session)
             }
             report.applied.append(step.label)

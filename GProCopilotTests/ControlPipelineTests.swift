@@ -2,6 +2,13 @@ import XCTest
 @testable import GProCopilot
 
 final class ControlPipelineTests: XCTestCase {
+    /// 模拟未声明 frontSightRefresh 的旧 Agent。
+    private func legacyCapabilities() -> MonitorCapabilities {
+        var caps = MonitorCapabilities.full
+        caps.frontSightRefresh = false
+        return caps
+    }
+
     private struct LightCall: Equatable {
         let mode: String
         let illumination: Int?
@@ -13,6 +20,8 @@ final class ControlPipelineTests: XCTestCase {
         var state: MonitorSessionState = .disconnected
         var settingsResponse: [String: String] = [:]
         var jniResponse: [String: String] = [:]
+        var applyJniWrites = true
+        func setApplyJniWrites(_ value: Bool) { applyJniWrites = value }
         var deviceStateResponse = MonitorDeviceState(volume: 40, muted: false, backlight: 60)
         func setDeviceStateResponse(_ value: MonitorDeviceState) { deviceStateResponse = value }
         var failNextWrite = false
@@ -155,7 +164,79 @@ final class ControlPipelineTests: XCTestCase {
             rampCalls.append((value, durationMs))
         }
 
+        var pausedJniKeys: [String]?
+        var jniReadStarted: XCTestExpectation?
+        var jniReadWaiter: CheckedContinuation<Void, Never>?
+        var signalReadStarted: XCTestExpectation?
+        var signalReadWaiter: CheckedContinuation<Void, Never>?
+        var signalReadSkipCount = 0
+        var pausedJniWriteKey: String?
+        var jniWriteStarted: XCTestExpectation?
+        var jniWriteWaiter: CheckedContinuation<Void, Never>?
+
+        func pauseNextJniWriteAck(_ key: String, started: XCTestExpectation) {
+            pausedJniWriteKey = key
+            jniWriteStarted = started
+        }
+        func releaseJniWriteAck() {
+            pausedJniWriteKey = nil
+            let waiter = jniWriteWaiter
+            jniWriteWaiter = nil
+            waiter?.resume()
+        }
+
+        func pauseNextJniRead(_ keys: [String], started: XCTestExpectation) {
+            pausedJniKeys = keys
+            jniReadStarted = started
+        }
+        func releaseJniRead() {
+            pausedJniKeys = nil
+            let waiter = jniReadWaiter
+            jniReadWaiter = nil
+            waiter?.resume()
+        }
+        func pauseNextSignalRead(started: XCTestExpectation, skipping: Int = 0) {
+            signalReadSkipCount = skipping
+            signalReadStarted = started
+        }
+        func releaseSignalRead() {
+            signalReadStarted = nil
+            let waiter = signalReadWaiter
+            signalReadWaiter = nil
+            waiter?.resume()
+        }
+
+        var settingsReadKeys: [[String]] = []
+        var videoSignalResponse: VideoSignalInfo?
+        var videoSignalCalls = 0
+        func setVideoSignal(_ value: VideoSignalInfo?) { videoSignalResponse = value }
+        func videoSignalInfo() async throws -> VideoSignalInfo {
+            videoSignalCalls += 1
+            if signalReadSkipCount > 0 {
+                signalReadSkipCount -= 1
+            } else if let started = signalReadStarted {
+                signalReadStarted = nil
+                await withCheckedContinuation { continuation in
+                    signalReadWaiter = continuation
+                    started.fulfill()
+                }
+            }
+            guard let videoSignalResponse else {
+                throw MonitorSessionError.unsupportedCapability("video.info")
+            }
+            return videoSignalResponse
+        }
+        var frontSightRefreshCalls = 0
+        var failFrontSightRefresh = false
+        func setFailFrontSightRefresh(_ value: Bool) { failFrontSightRefresh = value }
+        func frontSightRefresh() async throws {
+            frontSightRefreshCalls += 1
+            if failFrontSightRefresh {
+                throw MonitorSessionError.commandFailed("frontsight refresh failed")
+            }
+        }
         func getSettings(_ keys: [String]) async throws -> [String: String] {
+            settingsReadKeys.append(keys)
             let captured = settingsResponse
             if pauseSettingsReads {
                 await withCheckedContinuation { continuation in
@@ -179,6 +260,16 @@ final class ControlPipelineTests: XCTestCase {
         }
 
         func jniBatchGet(_ keys: [String]) async throws -> [String: String] {
+            let captured = jniResponse
+            if pausedJniKeys == keys {
+                pausedJniKeys = nil
+                await withCheckedContinuation { continuation in
+                    jniReadWaiter = continuation
+                    jniReadStarted?.fulfill()
+                    jniReadStarted = nil
+                }
+                return captured
+            }
             if readDelayNs > 0 { try? await Task.sleep(nanoseconds: readDelayNs) }
             return jniResponse
         }
@@ -189,6 +280,15 @@ final class ControlPipelineTests: XCTestCase {
                 throw MonitorSessionError.commandFailed("jni failed")
             }
             jniSetCalls.append((key, value, upd))
+            if applyJniWrites { jniResponse[key] = String(value) }
+            if pausedJniWriteKey == key {
+                pausedJniWriteKey = nil
+                await withCheckedContinuation { continuation in
+                    jniWriteWaiter = continuation
+                    jniWriteStarted?.fulfill()
+                    jniWriteStarted = nil
+                }
+            }
         }
 
         func jniColorGains(red: Int, green: Int, blue: Int) async throws {
@@ -1044,6 +1144,1134 @@ final class ControlPipelineTests: XCTestCase {
         let value = await pipeline.snapshot.backlight
         XCTAssertEqual(value, 20, "冷却结束后应接受设备侧背光变化")
     }
+
+    // MARK: - 游戏子场景与全端口 VRR 状态机
+
+    func testGamePresetWritesOnlyPresetKeyAndKeepsGameGrouping() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse(["picture_mode": "10", "picture_preset_scenario": "10"])
+        await session.setJniResponse([
+            "g_video__picture_mode": "10",
+            "g_video__preset_picture_mode": "10",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configurePresetRefreshDelay(0)
+        await pipeline.refresh(.overview)
+
+        try await pipeline.setGamePreset(.fps, isHDR: false)
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(calls.map { $0.0 }, ["g_video__preset_picture_mode"])
+        XCTAssertEqual(calls.first?.1, 64)
+        XCTAssertEqual(calls.first?.2, 3)
+        let snap = await pipeline.snapshot
+        XCTAssertEqual(snap.pictureMode, 4, "概览页仍应归类为游戏主模式")
+        XCTAssertEqual(snap.gamePreset, .fps)
+        let settings = await session.settingSetCalls
+        XCTAssertTrue(settings.contains { $0.0 == "picture_preset_scenario" && $0.1 == "64" })
+    }
+
+    func testCrosshairUsesFrontSightRefreshWithoutPictureModeWrites() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse([
+            "picture_mode": "64",
+            "picture_preset_scenario": "64",
+        ])
+        await session.setJniResponse([
+            "g_video__picture_mode": "64",
+            "g_video__preset_picture_mode": "64",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.overview)
+
+        try await pipeline.setCrosshair(3)
+
+        let refreshCalls = await session.frontSightRefreshCalls
+        XCTAssertEqual(refreshCalls, 1, "新 Agent 必须调用一次准星刷新")
+        let settings = await session.settingSetCalls
+        XCTAssertEqual(settings.map { $0.0 }, ["front_sight_index"])
+        XCTAssertEqual(settings.map { $0.1 }, ["3"])
+        let jni = await session.jniSetCalls
+        XCTAssertTrue(jni.isEmpty, "新 Agent 路径不得写任何 JNI 画面键")
+        let crosshair = await pipeline.snapshot.crosshair
+        XCTAssertEqual(crosshair, 3)
+    }
+
+    func testCrosshairOffUsesFrontSightRefreshWithoutPictureModeWrites() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse([
+            "picture_mode": "64",
+            "picture_preset_scenario": "64",
+        ])
+        await session.setJniResponse([
+            "g_video__picture_mode": "64",
+            "g_video__preset_picture_mode": "64",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.overview)
+
+        try await pipeline.setCrosshair(0)
+
+        let refreshCalls = await session.frontSightRefreshCalls
+        XCTAssertEqual(refreshCalls, 1)
+        let settings = await session.settingSetCalls
+        XCTAssertEqual(settings.map { $0.0 }, ["front_sight_index"])
+        XCTAssertEqual(settings.map { $0.1 }, ["0"])
+        let jni = await session.jniSetCalls
+        XCTAssertTrue(jni.isEmpty)
+    }
+
+    func testFrontSightRefreshFailureKeepsSettingWithoutPictureModeFallback() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse([
+            "picture_mode": "64",
+            "picture_preset_scenario": "64",
+        ])
+        await session.setJniResponse([
+            "g_video__picture_mode": "64",
+            "g_video__preset_picture_mode": "64",
+        ])
+        await session.setFailFrontSightRefresh(true)
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.overview)
+
+        try await pipeline.setCrosshair(2)
+
+        let refreshCalls = await session.frontSightRefreshCalls
+        XCTAssertEqual(refreshCalls, 1)
+        let settings = await session.settingSetCalls
+        XCTAssertEqual(settings.map { $0.0 }, ["front_sight_index"])
+        let jni = await session.jniSetCalls
+        XCTAssertTrue(jni.isEmpty, "刷新失败也不得回退到会黑屏的画面模式写入")
+        let crosshair = await pipeline.snapshot.crosshair
+        XCTAssertEqual(crosshair, 2)
+    }
+
+    func testCrosshairRetriggerRestoresActivePresetInsteadOfPlainGame() async throws {
+        let session = FakeSession()
+        await session.setConnected(legacyCapabilities())
+        await session.setSettingsResponse([
+            "picture_mode": "64",
+            "picture_preset_scenario": "64",
+        ])
+        await session.setJniResponse([
+            "g_video__picture_mode": "64",
+            "g_video__preset_picture_mode": "64",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.overview)
+        let before = await pipeline.snapshot.gamePreset
+        XCTAssertEqual(before, .fps)
+
+        try await pipeline.setCrosshair(2)
+
+        let jniCalls = await session.jniSetCalls.filter { $0.0.hasPrefix("g_video__") }
+        XCTAssertEqual(jniCalls.map { $0.0 }, ["g_video__preset_picture_mode"])
+        XCTAssertEqual(jniCalls.first?.1, 64, "重触发后必须回到当前 FPS 子场景")
+        let pictureWrites = await session.settingSetCalls
+            .filter { $0.0 == "picture_mode" }
+            .map { $0.1 }
+        XCTAssertEqual(pictureWrites, ["14", "64"])
+        let snap = await pipeline.snapshot
+        XCTAssertEqual(snap.gamePreset, .fps)
+    }
+
+    func testCrosshairRetriggerUsesHDRGameModeWhenNoPresetIsActive() async throws {
+        let session = FakeSession()
+        await session.setConnected(legacyCapabilities())
+        await session.setSettingsResponse([
+            "picture_mode": "16",
+            "picture_preset_scenario": "14",
+        ])
+        await session.setJniResponse([
+            "g_video__picture_mode": "16",
+            "g_video__preset_picture_mode": "14",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.overview)
+        let snap = await pipeline.snapshot
+        XCTAssertEqual(snap.pictureMode, 15, "HDR 游戏主模式")
+        XCTAssertNil(snap.gamePreset)
+
+        try await pipeline.setCrosshair(1)
+
+        let pictureWrites = await session.settingSetCalls
+            .filter { $0.0 == "picture_mode" }
+            .map { $0.1 }
+        XCTAssertEqual(pictureWrites, ["18", "16"], "HDR 重触发的标准与游戏模式都必须留在 HDR 域")
+        let jniCalls = await session.jniSetCalls.filter { $0.0 == "g_video__picture_mode" }
+        XCTAssertEqual(jniCalls.first?.1, 16)
+    }
+
+    func testCrosshairHDRRetriggerNeverWritesSDRStandardMode() async throws {
+        let session = FakeSession()
+        await session.setConnected(legacyCapabilities())
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["picture_mode": "25", "picture_preset_scenario": "25"])
+        await session.setJniResponse([
+            "g_video__picture_mode": "25", "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.overview)
+
+        try await pipeline.setCrosshair(2)
+
+        let modes = await session.settingSetCalls.filter { $0.0 == "picture_mode" }.map { $0.1 }
+        XCTAssertEqual(modes, ["18", "25"], "HDR FPS 的刷新全程不得经过 SDR 原始模式 14")
+        let jni = await session.jniSetCalls
+        XCTAssertEqual(jni.filter { $0.0 == "g_video__preset_picture_mode" }.map { $0.1 }, [25])
+        let crosshair = await pipeline.snapshot.crosshair
+        XCTAssertEqual(crosshair, 2)
+    }
+
+    func testSetMode320WritesDoubleOnTupleAndVerifiesReadback() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "3",
+            "g_video__freesync_switch": "1",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.refresh(.game)
+
+        try await pipeline.setMode320Hz(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(calls.map { $0.0 },
+                       ["g_video__freesync_switch", "g_fusion_picture__hdmi_edid_version"],
+                       "必须先写可变刷新、最后写 EDID")
+        XCTAssertEqual(calls.map { $0.1 }, [3, 5])
+        let snap = await pipeline.snapshot
+        XCTAssertEqual(snap.mode320Hz, true)
+        XCTAssertEqual(snap.freesync, true)
+    }
+
+    func testHDMI320OnlyUsesHDRSafeTargetAndWriteOrder() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(0)
+
+        try await pipeline.setMode320Hz(true)
+
+        let calls = await session.jniSetCalls
+        let vrrWrites = Array(calls.prefix(1))
+        XCTAssertEqual(vrrWrites.map { $0.0 },
+                       ["g_fusion_picture__hdmi_edid_version"],
+                       "320Hz 开、FreeSync 关时 FS 已是 0，只需补写 EDID")
+        XCTAssertEqual(vrrWrites.map { $0.1 }, [5],
+                       "仅 320Hz 必须写 HDR 安全的 EDID 5，绝不写 FS 2")
+        XCTAssertFalse(calls.contains {
+            $0.0 == "g_video__freesync_switch" && $0.1 == 2
+        }, "FS 2 会让固件把 EDID 规范化为 6，源端关闭 HDR")
+        let snap = await pipeline.snapshot
+        XCTAssertEqual(snap.mode320Hz, true)
+        XCTAssertEqual(snap.freesync, false)
+    }
+
+    /// 已经是目标组合（含 (5,0)）时不做任何写入，避免多余热插拔重协商。
+    func testHDMIAlreadySatisfiedVRRTargetWritesNothing() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "5",
+            "g_video__freesync_switch": "0",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 200_000_000,
+                                            intervalNanoseconds: 10_000_000)
+
+        try await pipeline.setMode320Hz(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertTrue(calls.isEmpty, "目标已达成时不得重复下发：\(calls)")
+    }
+
+    /// 旧版本留下的 (6,2) 语义上仍是“320Hz 开 + FreeSync 关”，
+    /// 但 EDID 6 会让源端关闭 HDR，事务必须补写 EDID 5 修复。
+    func testHDMIEDID6StateIsRepairedToHDRSafeTuple() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "6",
+            "g_video__freesync_switch": "2",
+            "g_video__picture_mode": "16",
+            "g_video__preset_picture_mode": "16",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(0)
+
+        try await pipeline.setMode320Hz(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(Array(calls.prefix(2)).map { $0.0 },
+                       ["g_video__freesync_switch", "g_fusion_picture__hdmi_edid_version"],
+                       "先关 FS（落到 EDID 1），再补写 EDID 5，全程不写 EDID 6")
+        XCTAssertEqual(Array(calls.prefix(2)).map { $0.1 }, [0, 5])
+        let snap = await pipeline.snapshot
+        XCTAssertEqual(snap.mode320Hz, true)
+        XCTAssertEqual(snap.freesync, false)
+    }
+
+    func testVRRWriteRestoresActiveGamePresetAfterFirmwareSmartSwitch() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(0)
+
+        try await pipeline.setMode320Hz(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(Array(calls.prefix(1)).map { $0.0 },
+                       ["g_fusion_picture__hdmi_edid_version"])
+        XCTAssertTrue(calls.contains {
+            $0.0 == "g_video__preset_picture_mode" && $0.1 == 25
+        }, "固件 smart switch 重置后必须写回当前 FPS 子场景")
+        XCTAssertFalse(calls.contains { $0.0 == "g_video__picture_mode" })
+        let settings = await session.settingSetCalls
+        XCTAssertTrue(settings.contains {
+            $0.0 == "picture_preset_scenario" && $0.1 == "25"
+        })
+    }
+
+    func testVRRWriteRestoresNonPresetPictureMode() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "18",
+            "g_video__preset_picture_mode": "18",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(0)
+
+        try await pipeline.setMode320Hz(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertTrue(calls.contains {
+            $0.0 == "g_video__picture_mode" && $0.1 == 18
+        }, "HDR 标准等非预置模式应通过 picture_mode 写回")
+        XCTAssertFalse(calls.contains { $0.0 == "g_video__preset_picture_mode" })
+    }
+
+    func testVRRRestorePrefersNonGamePictureRawOverStalePreset() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            // 主模式是 HDR 标准 18，preset 键残留旧的 25。
+            "g_video__picture_mode": "18",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(0)
+
+        try await pipeline.setMode320Hz(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertTrue(calls.contains {
+            $0.0 == "g_video__picture_mode" && $0.1 == 18
+        }, "非游戏主模式必须用 picture_mode 恢复 18")
+        XCTAssertFalse(calls.contains {
+            $0.0 == "g_video__preset_picture_mode" && $0.1 == 25
+        }, "陈旧的 preset 25 不能把标准模式拉回游戏")
+    }
+
+    func testPendingVRRPictureRestoreCancelledByPresetSwitch() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(300_000_000)
+
+        try await pipeline.setMode320Hz(true)
+        try await pipeline.setGamePreset(.rpg, isHDR: false)
+        try await Task.sleep(for: .milliseconds(700))
+
+        let calls = await session.jniSetCalls
+        let switchIndex = calls.lastIndex {
+            $0.0 == "g_video__preset_picture_mode" && $0.1 == 26
+        }
+        guard let switchIndex else {
+            return XCTFail("切子场景写入缺失")
+        }
+        XCTAssertFalse(calls[(switchIndex + 1)...].contains {
+            $0.0 == "g_video__preset_picture_mode" && $0.1 == 25
+        }, "切子场景后，待执行的 25 补写必须作废")
+    }
+
+    func testPendingVRRPictureRestoreCancelledByModeSwitch() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(300_000_000)
+
+        try await pipeline.setMode320Hz(true)
+        try await pipeline.setPictureMode(22)
+        try await Task.sleep(for: .milliseconds(700))
+
+        let calls = await session.jniSetCalls
+        let movieIndex = calls.lastIndex {
+            $0.0 == "g_video__picture_mode" && $0.1 == 18
+        }
+        guard let movieIndex else {
+            return XCTFail("HDR 标准模式写入缺失")
+        }
+        XCTAssertFalse(calls[(movieIndex + 1)...].contains {
+            $0.0 == "g_video__preset_picture_mode" && $0.1 == 25
+        }, "切 HDR 标准模式后，待执行的补写必须作废")
+    }
+
+    func testPendingVRRPictureRestoreCancelledByDisconnect() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(300_000_000)
+        await pipeline.start()
+
+        try await pipeline.setMode320Hz(true)
+        await session.setDisconnected()
+        try await Task.sleep(for: .milliseconds(700))
+
+        let calls = await session.jniSetCalls
+        let restoreCount = calls.filter {
+            $0.0 == "g_video__preset_picture_mode" && $0.1 == 25
+        }.count
+        XCTAssertEqual(restoreCount, 1, "断链后不得继续补写模式")
+    }
+
+    private func makePausedVRRFixture(retry: UInt64 = 0) async -> (FakeSession, ControlPipeline) {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1", "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25", "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 1_000_000_000,
+                                            intervalNanoseconds: 1_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(retry)
+        return (session, pipeline)
+    }
+
+    func testPictureModeSignalReadCannotOvertakeNewerPreset() async throws {
+        let (session, pipeline) = await makePausedVRRFixture()
+        let paused = expectation(description: "old mode signal read")
+        await session.pauseNextSignalRead(started: paused)
+        let old = Task { try await pipeline.setPictureMode(22) }
+        await fulfillment(of: [paused], timeout: 2)
+        try await pipeline.setGamePreset(.rpg, isHDR: true)
+        await session.releaseSignalRead()
+        try await old.value
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(calls.map { $0.0 }, ["g_video__preset_picture_mode"])
+        XCTAssertEqual(calls.map { $0.1 }, [26], "较早的模式查询不能覆盖较新的 RPG 选择")
+    }
+
+    func testPresetSignalReadCannotOvertakeNewerMode() async throws {
+        let (session, pipeline) = await makePausedVRRFixture()
+        let paused = expectation(description: "old preset signal read")
+        await session.pauseNextSignalRead(started: paused)
+        let old = Task { try await pipeline.setGamePreset(.rpg, isHDR: true) }
+        await fulfillment(of: [paused], timeout: 2)
+        try await pipeline.setPictureMode(22)
+        await session.releaseSignalRead()
+        try await old.value
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(calls.map { $0.0 }, ["g_video__picture_mode"])
+        XCTAssertEqual(calls.map { $0.1 }, [18])
+    }
+
+    func testPictureModeAckCannotMirrorOverNewerPreset() async throws {
+        let (session, pipeline) = await makePausedVRRFixture()
+        let paused = expectation(description: "old mode JNI acknowledgement")
+        await session.pauseNextJniWriteAck("g_video__picture_mode", started: paused)
+        let old = Task { try await pipeline.setPictureMode(22) }
+        await fulfillment(of: [paused], timeout: 2)
+        try await pipeline.setGamePreset(.rpg, isHDR: true)
+        await session.releaseJniWriteAck()
+        try await old.value
+
+        let settings = await session.settingSetCalls.filter { $0.0 == "picture_mode" }.map { $0.1 }
+        XCTAssertEqual(settings, ["26"], "旧 JNI 已发送，但其迟到确认不能继续写旧 Settings 镜像")
+    }
+
+    func testPresetAckCannotMirrorOverNewerMode() async throws {
+        let (session, pipeline) = await makePausedVRRFixture()
+        let paused = expectation(description: "old preset JNI acknowledgement")
+        await session.pauseNextJniWriteAck("g_video__preset_picture_mode", started: paused)
+        let old = Task { try await pipeline.setGamePreset(.rpg, isHDR: true) }
+        await fulfillment(of: [paused], timeout: 2)
+        try await pipeline.setPictureMode(22)
+        await session.releaseJniWriteAck()
+        try await old.value
+
+        let settings = await session.settingSetCalls.filter { $0.0 == "picture_mode" }.map { $0.1 }
+        XCTAssertEqual(settings, ["18"])
+    }
+
+    func testCrosshairRestoreCannotOvertakeModeChangedDuringSignalRead() async throws {
+        let (session, pipeline) = await makePausedVRRFixture()
+        await session.setConnected(legacyCapabilities())
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.overview)
+        let paused = expectation(description: "crosshair final signal read")
+        await session.pauseNextSignalRead(started: paused, skipping: 1)
+        let old = Task { try await pipeline.setCrosshair(2) }
+        await fulfillment(of: [paused], timeout: 2)
+        try await pipeline.setPictureMode(22)
+        let before = await session.jniSetCalls.count
+        await session.releaseSignalRead()
+        try await old.value
+
+        let after = await session.jniSetCalls.count
+        XCTAssertEqual(after, before, "准星的迟到恢复不得把新标准模式改回游戏")
+        let settings = await session.settingSetCalls.filter { $0.0 == "picture_mode" }.map { $0.1 }
+        XCTAssertEqual(settings, ["18", "18"])
+    }
+
+    func testVRRPollingCannotRestoreOverNewerPictureMode() async throws {
+        let (session, pipeline) = await makePausedVRRFixture()
+        let paused = expectation(description: "VRR confirmation paused")
+        await session.pauseNextJniRead(
+            ["g_fusion_picture__hdmi_edid_version", "g_video__freesync_switch"], started: paused)
+        let old = Task { try await pipeline.setMode320Hz(true) }
+        await fulfillment(of: [paused], timeout: 2)
+
+        try await pipeline.setPictureMode(22)
+        await session.releaseJniRead()
+        try await old.value
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(calls.filter { $0.0 == "g_video__picture_mode" }.map { $0.1 }, [18])
+        XCTAssertFalse(calls.contains { $0.0 == "g_video__preset_picture_mode" && $0.1 == 25 },
+                       "旧 VRR 回读不得在用户切 HDR 标准后恢复 FPS25")
+    }
+
+    func testVRRPreflightCannotWriteAfterNewerModeRequest() async throws {
+        let (session, pipeline) = await makePausedVRRFixture()
+        let paused = expectation(description: "VRR initial state paused")
+        await session.pauseNextJniRead([
+            "g_fusion_picture__hdmi_edid_version", "g_video__freesync_switch",
+            "g_video__picture_mode", "g_video__preset_picture_mode",
+        ], started: paused)
+        let old = Task { try await pipeline.setMode320Hz(true) }
+        await fulfillment(of: [paused], timeout: 2)
+        try await pipeline.setPictureMode(22)
+        await session.releaseJniRead()
+        try await old.value
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(calls.map { $0.0 }, ["g_video__picture_mode"],
+                       "准备阶段已失效的 VRR 不得迟到启动或写入硬件")
+    }
+
+    func testVRRMidWriteReadCannotResumeAfterNewerVRRRequest() async throws {
+        let (session, pipeline) = await makePausedVRRFixture()
+        let paused = expectation(description: "HDMI normalized EDID read paused")
+        await session.pauseNextJniRead(["g_fusion_picture__hdmi_edid_version"], started: paused)
+        let old = Task { try await pipeline.setFreesync(true) }
+        await fulfillment(of: [paused], timeout: 2)
+        try await pipeline.setVRR(mode320: false, freesync: false)
+        await session.releaseJniRead()
+        try await old.value
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(calls.filter { $0.0 == "g_video__freesync_switch" }.map { $0.1 }, [1, 0])
+        XCTAssertFalse(calls.contains { $0.0 == "g_fusion_picture__hdmi_edid_version" && $0.1 == 3 },
+                       "旧 FS 请求在新双关事务后不得补写 EDID3")
+    }
+
+    func testCancelledVRRPollingStopsRestoreAndReleasesTransition() async throws {
+        let (session, pipeline) = await makePausedVRRFixture()
+        let log = EventLog()
+        let stream = await pipeline.subscribeEvents()
+        let consumer = Task { for await event in stream { await log.append(event) } }
+        defer { consumer.cancel() }
+        let paused = expectation(description: "cancel during readback")
+        await session.pauseNextJniRead(
+            ["g_fusion_picture__hdmi_edid_version", "g_video__freesync_switch"], started: paused)
+        let old = Task { try await pipeline.setMode320Hz(true) }
+        await fulfillment(of: [paused], timeout: 2)
+        old.cancel()
+        await session.releaseJniRead()
+        _ = try? await old.value
+        try await Task.sleep(for: .milliseconds(30))
+
+        let calls = await session.jniSetCalls
+        XCTAssertFalse(calls.contains { $0.0 == "g_video__preset_picture_mode" })
+        let transitions = await log.values.compactMap { event -> Bool? in
+            if case .vrrTransitionChanged(let active) = event { return active }
+            return nil
+        }
+        XCTAssertEqual(transitions, [true, false], "取消必须释放自己的过渡态")
+    }
+
+    func testDelayedVRRSignalReadCannotRestoreAfterModeSwitch() async throws {
+        let (session, pipeline) = await makePausedVRRFixture(retry: 100_000_000)
+        try await pipeline.setMode320Hz(true)
+        let paused = expectation(description: "delayed restore signal read paused")
+        await session.pauseNextSignalRead(started: paused)
+        await fulfillment(of: [paused], timeout: 2)
+        try await pipeline.setPictureMode(22)
+        await session.releaseSignalRead()
+        try await Task.sleep(for: .milliseconds(100))
+
+        let calls = await session.jniSetCalls
+        guard let index = calls.lastIndex(where: { $0.0 == "g_video__picture_mode" && $0.1 == 18 }) else {
+            return XCTFail("new HDR standard write missing")
+        }
+        XCTAssertFalse(calls.dropFirst(index + 1).contains { $0.0 == "g_video__preset_picture_mode" },
+                       "已取消的补写在 video.info 返回后仍必须复核版本")
+    }
+
+    func testDelayedVRRSignalReadCannotRestoreAfterDisconnect() async throws {
+        let (session, pipeline) = await makePausedVRRFixture(retry: 100_000_000)
+        await pipeline.start()
+        try await pipeline.setMode320Hz(true)
+        let paused = expectation(description: "delayed restore signal read paused")
+        await session.pauseNextSignalRead(started: paused)
+        await fulfillment(of: [paused], timeout: 2)
+        await session.setDisconnected()
+        for _ in 0..<100 {
+            if await pipeline.snapshot == .empty { break }
+            await Task.yield()
+        }
+        let before = await session.jniSetCalls.count
+        await session.releaseSignalRead()
+        try await Task.sleep(for: .milliseconds(100))
+        let after = await session.jniSetCalls.count
+        XCTAssertEqual(after, before, "断链取消后不得在信号查询返回时继续写入")
+    }
+
+    func testOldImmediateRestoreCannotCancelNewTransactionRetry() async throws {
+        let (session, pipeline) = await makePausedVRRFixture(retry: 100_000_000)
+        let paused = expectation(description: "old immediate restore paused")
+        await session.pauseNextSignalRead(started: paused)
+        let old = Task { try await pipeline.setMode320Hz(true) }
+        await fulfillment(of: [paused], timeout: 2)
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "5", "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "18", "g_video__preset_picture_mode": "18",
+        ])
+        try await pipeline.setMode320Hz(false)
+        await session.releaseSignalRead()
+        try await old.value
+        try await Task.sleep(for: .milliseconds(250))
+
+        let calls = await session.jniSetCalls
+        XCTAssertFalse(calls.contains { $0.0 == "g_video__preset_picture_mode" && $0.1 == 25 })
+        XCTAssertEqual(calls.filter { $0.0 == "g_video__picture_mode" && $0.1 == 18 }.count, 2,
+                       "旧任务不能取消新事务的延迟模式补写")
+    }
+
+    func testVRRReadbackTimeoutSyncsToHardwareAndThrows() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setApplyJniWrites(false)
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 80_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.refresh(.game)
+
+        do {
+            try await pipeline.setMode320Hz(true)
+            XCTFail("硬件未生效时必须抛错")
+        } catch let error as ControlError {
+            guard case .writeFailed = error else {
+                return XCTFail("意外错误 \(error)")
+            }
+        }
+        let snap = await pipeline.snapshot
+        XCTAssertEqual(snap.mode320Hz, false, "超时后必须回到真实硬件读数")
+        XCTAssertEqual(snap.freesync, false)
+    }
+
+    /// 过渡期内固件 smart switch 的 SDR 10 瞬态只更新快照，不得泄漏成模式/HDR 事件。
+    func testVRRTransitionSuppressesTransientPictureModeEvents() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(300_000_000)
+        await pipeline.refresh(.picture)
+
+        let events = EventLog()
+        let stream = await pipeline.subscribeEvents()
+        let eventTask = Task { for await event in stream { await events.append(event) } }
+        defer { eventTask.cancel() }
+
+        try await pipeline.setMode320Hz(true)
+        // 过渡期内模拟固件 smart switch 的瞬态：硬件读到 SDR 游戏 10。
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "5",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "10",
+            "g_video__preset_picture_mode": "10",
+        ])
+        await pipeline.refresh(.picture)
+        try await Task.sleep(for: .milliseconds(100))
+        let during = await events.values
+        let snapDuring = await pipeline.snapshot
+        XCTAssertEqual(snapDuring.pictureMode, 4, "过渡期快照仍应跟随硬件读数")
+        XCTAssertFalse(during.contains { event in
+            if case .pictureModeChanged = event { return true }
+            return false
+        }, "过渡期不得发射画面模式变化事件")
+        XCTAssertFalse(during.contains { event in
+            if case .hdrChanged = event { return true }
+            return false
+        }, "过渡期不得发射 HDR 变化事件")
+
+        // 过渡结束后，稳定模式切换仍应正常触发事件。
+        try await Task.sleep(for: .milliseconds(500))
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "5",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        await pipeline.refresh(.picture)
+        try await Task.sleep(for: .milliseconds(100))
+        let after = await events.values
+        let snapAfter = await pipeline.snapshot
+        XCTAssertEqual(snapAfter.pictureMode, 15)
+        XCTAssertTrue(after.contains { event in
+            if case .pictureModeChanged(_, let newMode) = event { return newMode == 15 }
+            return false
+        }, "过渡结束后稳定模式变化必须恢复事件")
+    }
+
+    /// 补写窗口 > 0 时，2.5s 补写完成前不得提前刷新画面；完成后只做一次最终刷新。
+    func testVRRFinalRefreshWaitsForRestoreRetry() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(300_000_000)
+
+        try await pipeline.setMode320Hz(true)
+
+        let pictureReads: () async -> Int = {
+            await session.settingsReadKeys
+                .filter { $0.contains("picture_mode") }
+                .count
+        }
+        var count = await pictureReads()
+        XCTAssertEqual(count, 0, "补写前不得触发画面刷新")
+        try await Task.sleep(for: .milliseconds(150))
+        count = await pictureReads()
+        XCTAssertEqual(count, 0, "补写窗口内不得触发画面刷新")
+        try await Task.sleep(for: .milliseconds(450))
+        count = await pictureReads()
+        XCTAssertEqual(count, 1, "补写完成后只做一次最终画面刷新")
+    }
+
+    func testVRRTransactionEmitsTransitionLifecycle() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(100_000_000)
+        let events = EventLog()
+        let stream = await pipeline.subscribeEvents()
+        let eventTask = Task { for await event in stream { await events.append(event) } }
+        defer { eventTask.cancel() }
+
+        try await pipeline.setMode320Hz(true)
+        try await Task.sleep(for: .milliseconds(300))
+
+        let transitions = await events.values.compactMap { event -> Bool? in
+            if case .vrrTransitionChanged(let active) = event { return active }
+            return nil
+        }
+        XCTAssertEqual(transitions, [true, false], "过渡态必须先开、结束后关闭")
+    }
+
+    /// 信号域已从 HDR 变为 SDR 时，VRR 收尾绝不能把 HDR 原始值 25 写回。
+    func testVRRSkipsRestoreWhenSignalDomainChangedToSDR() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(0)
+
+        try await pipeline.setMode320Hz(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertTrue(calls.contains { $0.0 == "g_fusion_picture__hdmi_edid_version" })
+        XCTAssertFalse(calls.contains { $0.0 == "g_video__preset_picture_mode" },
+                       "SDR 信号下不得写回 HDR 子场景 25")
+        XCTAssertFalse(calls.contains { $0.0 == "g_video__picture_mode" },
+                       "SDR 信号下不得写回 HDR 主模式")
+    }
+
+    /// 信号域已从 SDR 变为 HDR 时，同样不得把 SDR 原始值 64/10 写回。
+    func testVRRSkipsRestoreWhenSignalDomainChangedToHDR() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "10",
+            "g_video__preset_picture_mode": "64",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(0)
+
+        try await pipeline.setMode320Hz(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertFalse(calls.contains {
+            $0.0 == "g_video__preset_picture_mode" && $0.1 == 64
+        }, "HDR 信号下不得写回 SDR 子场景 64")
+        XCTAssertFalse(calls.contains {
+            $0.0 == "g_video__picture_mode" && $0.1 == 10
+        }, "HDR 信号下不得写回 SDR 主模式 10")
+    }
+
+    /// 旧 Agent 不支持信号域读取时必须放弃恢复，不能无条件写回旧值。
+    func testVRRSkipsRestoreWhenSignalDomainUnknown() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        // videoSignalInfo 默认抛 unsupportedCapability。
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(0)
+
+        try await pipeline.setMode320Hz(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertFalse(calls.contains { $0.0 == "g_video__preset_picture_mode" })
+        XCTAssertFalse(calls.contains { $0.0 == "g_video__picture_mode" })
+    }
+
+    /// 物理 OSD 遗留的 (6,2) 必须能正常解码，并能按 HDR 安全目标修复。
+    func testLegacyEDID6TupleDecodesAndRepairs() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_fusion_picture__hdmi_edid_version": "6",
+            "g_video__freesync_switch": "2",
+            "g_video__picture_mode": "16",
+            "g_video__preset_picture_mode": "16",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(0)
+        await pipeline.refresh(.game)
+
+        var snap = await pipeline.snapshot
+        XCTAssertEqual(snap.mode320Hz, true, "(6,2) 语义上仍是 320Hz 开")
+        XCTAssertEqual(snap.freesync, false, "FS 2 语义上是关")
+
+        try await pipeline.setFreesync(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(Array(calls.prefix(2)).map { $0.0 },
+                       ["g_video__freesync_switch", "g_fusion_picture__hdmi_edid_version"])
+        XCTAssertEqual(Array(calls.prefix(2)).map { $0.1 }, [3, 5])
+        snap = await pipeline.snapshot
+        XCTAssertEqual(snap.mode320Hz, true)
+        XCTAssertEqual(snap.freesync, true)
+    }
+
+    /// 子场景写入必须以设备端真实信号域为准，不能信任调用方缓存的 isHDR。
+    func testSetGamePresetUsesRealSignalDomainOverCachedHint() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
+        let pipeline = ControlPipeline(session: session)
+
+        try await pipeline.setGamePreset(.fps, isHDR: true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertTrue(calls.contains {
+            $0.0 == "g_video__preset_picture_mode" && $0.1 == 64
+        }, "SDR 信号必须下发 SDR FPS 64，而不是 HDR 25")
+        XCTAssertFalse(calls.contains {
+            $0.0 == "g_video__preset_picture_mode" && $0.1 == 25
+        })
+    }
+
+    /// 信号域已变化时，直接切换跨域画面模式必须被拒绝。
+    func testSetPictureModeRejectsCrossDomainMode() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
+        let pipeline = ControlPipeline(session: session)
+
+        do {
+            try await pipeline.setPictureMode(15) // HDR 游戏
+            XCTFail("SDR 信号下写 HDR 模式必须被拒绝")
+        } catch let error as ControlError {
+            guard case .writeFailed = error else {
+                return XCTFail("意外错误 \(error)")
+            }
+        }
+        let calls = await session.jniSetCalls
+        XCTAssertTrue(calls.isEmpty, "被拒绝时不得下发任何硬件写入")
+    }
+
+    /// 信号域与缓存不一致时，准星重触发不得强行切换/恢复旧域模式。
+    func testCrosshairRetriggerSkippedWhenSignalDomainMismatch() async throws {
+        let session = FakeSession()
+        await session.setConnected(legacyCapabilities())
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
+        await session.setJniResponse([
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.game)
+
+        try await pipeline.setCrosshair(1)
+
+        let settings = await session.settingSetCalls
+        XCTAssertFalse(settings.contains { $0.0 == "picture_mode" && $0.1 == "14" },
+                       "域不一致时不得执行强制刷新")
+        let calls = await session.jniSetCalls
+        XCTAssertFalse(calls.contains { $0.0 == "g_video__preset_picture_mode" })
+    }
+
+    /// 三个画质刷新域都必须并入真实信号域，覆盖滞留的 HDR pictureMode。
+    func testRefreshPublishesRealSignalDomainAcrossScopes() async throws {
+        for scope in [RefreshScope.overview, .picture, .game] {
+            let session = FakeSession()
+            await session.setConnected()
+            await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
+            await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+            await session.setJniResponse([
+                "g_video__picture_mode": "25",
+                "g_video__preset_picture_mode": "25",
+                "g_fusion_picture__hdmi_edid_version": "1",
+                "g_video__freesync_switch": "0",
+            ])
+            let pipeline = ControlPipeline(session: session)
+
+            await pipeline.refresh(scope)
+
+            let snap = await pipeline.snapshot
+            XCTAssertEqual(snap.signalIsHDR, false, "\(scope.rawValue)")
+            XCTAssertFalse(snap.isHDR, "真实信号为 SDR 时不得沿用滞留的 HDR pictureMode")
+            let calls = await session.videoSignalCalls
+            XCTAssertEqual(calls, 1, "\(scope.rawValue)")
+        }
+    }
+
+    /// 旧 Agent 未声明 videoSignal 时不得发起查询，也不能影响其它字段。
+    func testRefreshSkipsSignalQueryForLegacyAgent() async throws {
+        let session = FakeSession()
+        await session.setConnected(MonitorCapabilities(versionCode: 10, jniRead: true,
+                                                       jniWrite: true, videoSignal: false))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+        ])
+        let pipeline = ControlPipeline(session: session)
+
+        await pipeline.refresh(.picture)
+
+        let snap = await pipeline.snapshot
+        XCTAssertNil(snap.signalIsHDR)
+        XCTAssertTrue(snap.isHDR, "无信号域读数时回退到 pictureMode")
+        let calls = await session.videoSignalCalls
+        XCTAssertEqual(calls, 0)
+    }
+
+    /// 跨域拒绝前必须把真实信号域写回快照，UI 才能立刻收敛。
+    func testCrossDomainRejectionSyncsSignalDomainIntoSnapshot() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniResponse([
+            "g_video__picture_mode": "10",
+            "g_video__preset_picture_mode": "10",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.refresh(.picture)
+        var snap = await pipeline.snapshot
+        XCTAssertTrue(snap.isHDR)
+        XCTAssertEqual(snap.signalIsHDR, true)
+
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
+        do {
+            try await pipeline.setPictureMode(15) // HDR 游戏
+            XCTFail("SDR 信号下写 HDR 模式必须被拒绝")
+        } catch {}
+        snap = await pipeline.snapshot
+        XCTAssertEqual(snap.signalIsHDR, false)
+        XCTAssertFalse(snap.isHDR)
+    }
+
+    func testDPVRRWriteIgnoresHDMICrossPortMirror() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse(["mitv.tvplayer.hdmi.last.source": "29"])
+        await session.setJniResponse([
+            "g_fusion_picture__dp_edid_version": "2",
+            "g_video__dp_adaptive_sync": "0",
+            // 非活动 HDMI 键在 DP 活动时可能被镜像；不得参与解码。
+            "g_video__freesync_switch": "3",
+            "g_fusion_picture__hdmi_edid_version": "1",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
+                                            intervalNanoseconds: 10_000_000)
+        await pipeline.refresh(.game)
+
+        try await pipeline.setFreesync(true)
+
+        let calls = await session.jniSetCalls
+        XCTAssertEqual(calls.map { $0.0 },
+                       ["g_video__dp_adaptive_sync"],
+                       "DP 只写变化的键：EDID 已是 2，不再重复下发")
+        XCTAssertEqual(calls.map { $0.1 }, [1])
+        let snap = await pipeline.snapshot
+        XCTAssertEqual(snap.freesync, true)
+        XCTAssertEqual(snap.mode320Hz, false)
+    }
+}
+
+private actor EventLog {
+    private var items: [PipelineEvent] = []
+    func append(_ event: PipelineEvent) { items.append(event) }
+    var values: [PipelineEvent] { items }
 }
 
 private final class SnapshotLog: @unchecked Sendable {

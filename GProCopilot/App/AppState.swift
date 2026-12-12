@@ -20,7 +20,8 @@ final class AppState: ObservableObject {
     let connection: ConnectionCoordinator
     let presets: ProfileCoordinator
     let brightness: BrightnessSyncCoordinator
-    let inputRules: InputAndRulesCoordinator
+    let input: InputCoordinator
+    let hdrDimming: HDRDimmingCoordinator
 
     // MARK: - 响应式状态
 
@@ -33,8 +34,16 @@ final class AppState: ObservableObject {
     @Published var menuBarPanelVisible = false
     @Published private(set) var isSwitchingSource = false
     @Published private(set) var sourceSwitchError: String?
+    /// 概览/显示页与游戏页分别持有错误，避免跨页文案串台。
+    @Published private(set) var pictureModeErrorMessage: String?
+    @Published private(set) var gameControlErrorMessage: String?
+    private var pictureModeOperation: UInt64 = 0
+    private var gameControlOperation: UInt64 = 0
     @Published private(set) var systemHDRState: SystemHDRState = .unsupported
     @Published private(set) var isHDRToggling = false
+    @Published var synchronizeVRRSwitches: Bool {
+        didSet { defaults.set(synchronizeVRRSwitches, forKey: AppPreferenceKey.synchronizeVRRSwitches) }
+    }
     @Published var restoreOnConnect: Bool {
         didSet {
             defaults.set(restoreOnConnect, forKey: AppPreferenceKey.restoreOnConnect)
@@ -59,6 +68,8 @@ final class AppState: ObservableObject {
     private var isConnectionInitializing = false
     /// 外接背光拖动期间暂停把管线快照广播到整个视图树；滑块由本地 @State 驱动。
     private var isMonitorBacklightDragging = false
+    /// 管线 VRR 事务过渡期：期间的画面模式瞬态不得触发控光绑定。
+    private var isVRRTransitionActive = false
     private var lastLoadedAt: [String: Date] = [:]
     private let now: () -> Date
     private var refreshGeneration: UInt64 = 0
@@ -84,6 +95,7 @@ final class AppState: ObservableObject {
         self.now = now
         self.logger = logger
         self.defaults = defaults
+        self.synchronizeVRRSwitches = defaults.bool(forKey: AppPreferenceKey.synchronizeVRRSwitches)
         self.deviceStateStore = DeviceControlStateStore(defaults: defaults)
         self.restoreOnConnect = defaults.object(forKey: AppPreferenceKey.restoreOnConnect) as? Bool ?? true
         self.provisioner = provisioner
@@ -122,8 +134,8 @@ final class AppState: ObservableObject {
             excludeBacklightProvider: { bright.isActive })
         self.presets = presetCoord
 
-        let rules = InputAndRulesCoordinator(pipeline: pipe, defaults: defaults)
-        self.inputRules = rules
+        self.input = InputCoordinator(pipeline: pipe, defaults: defaults)
+        self.hdrDimming = HDRDimmingCoordinator(pipeline: pipe, defaults: defaults)
 
         wireCoordinators()
         wireTermination()
@@ -159,7 +171,7 @@ final class AppState: ObservableObject {
             .store(in: &cancellables)
         brightness.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
-        inputRules.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        input.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
         connection.onLog = { [logger] level, message in logger.log(level, module: "Connection", message) }
@@ -195,28 +207,33 @@ final class AppState: ObservableObject {
             self?.menuBarPanelVisible == true || (NSApp.isActive && NSApp.windows.contains { $0.isVisible && $0.canBecomeMain })
         }
         brightness.onEnabledChanged = { [weak self] _ in
-            self?.inputRules.applyHotkeys()
+            self?.input.applyHotkeys()
         }
 
-        inputRules.onLog = { [logger] level, message in logger.log(level, module: "Input", message) }
-        inputRules.snapshotProvider = { [weak self] in self?.snapshot ?? .empty }
-        inputRules.canControlProvider = { [weak self] in
+        input.onLog = { [logger] level, message in logger.log(level, module: "Input", message) }
+        input.snapshotProvider = { [weak self] in self?.snapshot ?? .empty }
+        input.canControlProvider = { [weak self] in
             guard let self else { return false }
             return self.isConnected
         }
-        inputRules.isTargetAttachedProvider = { [weak self] in
+        input.isTargetAttachedProvider = { [weak self] in
             self?.isMonitorAttachedToMac ?? false
         }
-        inputRules.isBrightnessSyncActiveProvider = { [weak self] in
+        input.isBrightnessSyncActiveProvider = { [weak self] in
             self?.brightness.isActive ?? false
         }
-        inputRules.memoriesSuspendedProvider = { [weak self] in
-            self?.presets.memoriesSuspendedByProfile ?? false
+        hdrDimming.canControlProvider = { [weak self] in self?.isConnected ?? false }
+        hdrDimming.isSuspendedProvider = { [weak self] in
+            guard let self else { return true }
+            return self.isVRRTransitionActive || self.presets.isBusy
         }
-        inputRules.autoMatchKeywordsProvider = { [weak self] in
+        hdrDimming.onLog = { [logger] level, message in logger.log(level, module: "Display", message) }
+        hdrDimming.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        input.autoMatchKeywordsProvider = { [weak self] in
             self?.connection.autoMatchKeywords ?? [MonitorModelRegistry.edidProductName]
         }
-        inputRules.onUserBacklightAdjusted = { [weak self] value in
+        input.onUserBacklightAdjusted = { [weak self] value in
             self?.brightness.recordUserBacklight(value, source: .user)
         }
     }
@@ -413,11 +430,20 @@ final class AppState: ObservableObject {
             })
 
         presets.startScheduling()
-        inputRules.applyHotkeys()
+        input.applyHotkeys()
 
         Task { [weak self] in
             guard let self else { return }
             await self.pipeline.start()
+            // 连接初始化可能立即刷新并发出首个 hdrChanged；必须先安装无重放的事件订阅。
+            // 初始快照就绪也不能先于事件订阅，否则紧接着的用户刷新可能丢失联动事件。
+            let eventStream = await self.pipeline.subscribeEvents()
+            self.eventTask = Task { [weak self] in
+                for await event in eventStream {
+                    guard let self else { break }
+                    await self.handlePipelineEvent(event)
+                }
+            }
             await self.connection.start()
 
             let snapStream = await self.pipeline.subscribeSnapshots()
@@ -429,7 +455,7 @@ final class AppState: ObservableObject {
                         self.snapshot = snap
                     }
                     self.hasReceivedInitialSnapshot = true
-                    self.inputRules.observeConfirmedLightMode(await self.pipeline.confirmedLightMode)
+                    self.input.observeConfirmedLightMode(await self.pipeline.confirmedLightMode)
                 }
             }
 
@@ -441,21 +467,13 @@ final class AppState: ObservableObject {
                 }
             }
 
-            let eventStream = await self.pipeline.subscribeEvents()
-            self.eventTask = Task { [weak self] in
-                for await event in eventStream {
-                    guard let self else { break }
-                    self.handlePipelineEvent(event)
-                }
-            }
-
             if self.connection.savedMonitor != nil {
                 await self.connection.restoreSavedMonitor()
             }
         }
     }
 
-    private func handlePipelineEvent(_ event: PipelineEvent) {
+    private func handlePipelineEvent(_ event: PipelineEvent) async {
         switch event {
         case .log(let message):
             logger.log(message.hasPrefix("刷新 ") ? .warn : .error, module: "Control", message)
@@ -464,8 +482,12 @@ final class AppState: ObservableObject {
             brightness.recordUserBacklight(value, source: .remote)
         case .pictureEditedByUser:
             presets.scheduleAutosaveActiveProfile()
-        case .hdrChanged, .pictureModeChanged:
-            inputRules.handlePipelineEvent(event, snapshot: snapshot)
+        case .vrrTransitionChanged(let isActive):
+            isVRRTransitionActive = isActive
+        case .hdrChanged:
+            await hdrDimming.handlePipelineEvent(event)
+        case .pictureModeChanged:
+            break
         }
     }
 
@@ -764,8 +786,34 @@ final class AppState: ObservableObject {
         }
     }
 
+    func dismissPictureModeError() {
+        pictureModeOperation &+= 1
+        pictureModeErrorMessage = nil
+    }
+
+    func dismissGameControlError() {
+        gameControlOperation &+= 1
+        gameControlErrorMessage = nil
+    }
+
     func setMode(_ mode: Int) {
-        Task { try? await pipeline.setPictureMode(mode) }
+        dismissPictureModeError()
+        let operation = pictureModeOperation
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pipeline.setPictureMode(mode)
+            } catch {
+                guard self.pictureModeOperation == operation else { return }
+                self.pictureModeErrorMessage = error.localizedDescription
+                self.logger.log(.error, module: "Control",
+                                "画面模式切换失败：\(error.localizedDescription)")
+                // 跨域拒绝时管线已同步真实信号域；这里再取一次快照并刷新当前页，
+                // 让模式按钮立刻收敛到正确的 HDR / SDR 分组。
+                self.snapshot = await self.pipeline.snapshot
+                self.refreshActivePage()
+            }
+        }
     }
 
     func setColorTemp(_ uiValue: Int) {
@@ -781,7 +829,6 @@ final class AppState: ObservableObject {
     }
 
     func setLocalDimming(_ value: Int) {
-        inputRules.recordLocalDimmingForCurrentHDR(value, isHDR: snapshot.isHDR)
         Task { try? await pipeline.setLocalDimming(value) }
     }
 
@@ -816,12 +863,54 @@ final class AppState: ObservableObject {
     }
 
     func setMode320(_ enabled: Bool) {
-        Task { try? await pipeline.setMode320Hz(enabled) }
+        let linked = synchronizeVRRSwitches
+        performGameControl { [pipeline] in
+            if linked { try await pipeline.setVRR(mode320: enabled, freesync: enabled) }
+            else { try await pipeline.setMode320Hz(enabled) }
+        }
     }
 
     func setFreesync(_ enabled: Bool) {
-        inputRules.recordFreesyncForCurrentMode(enabled, pictureMode: snapshot.pictureMode)
-        Task { try? await pipeline.setFreesync(enabled) }
+        let linked = synchronizeVRRSwitches
+        performGameControl { [pipeline] in
+            if linked { try await pipeline.setVRR(mode320: enabled, freesync: enabled) }
+            else { try await pipeline.setFreesync(enabled) }
+        }
+    }
+
+    var hdrDimmingBindingEnabled: Bool {
+        get { hdrDimming.enabled }
+        set { hdrDimming.enabled = newValue }
+    }
+    var hdrDimmingHDRLevel: Int {
+        get { hdrDimming.hdrLevel }
+        set { Task { await hdrDimming.setLevel(newValue, forHDR: true) } }
+    }
+    var hdrDimmingSDRLevel: Int {
+        get { hdrDimming.sdrLevel }
+        set { Task { await hdrDimming.setLevel(newValue, forHDR: false) } }
+    }
+
+    func setGamePreset(_ preset: GamePreset) {
+        let isHDR = isHDRNow
+        performGameControl { [pipeline] in
+            try await pipeline.setGamePreset(preset, isHDR: isHDR)
+        }
+    }
+
+    private func performGameControl(_ work: @escaping () async throws -> Void) {
+        dismissGameControlError()
+        let operation = gameControlOperation
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await work()
+            } catch {
+                guard self.gameControlOperation == operation else { return }
+                self.gameControlErrorMessage = error.localizedDescription
+                self.snapshot = await self.pipeline.snapshot
+            }
+        }
     }
 
     func setSource(_ input: Int) {
@@ -932,7 +1021,7 @@ final class AppState: ObservableObject {
             guard let self else { return }
             do {
                 try await self.pipeline.setLightMode(value)
-                self.inputRules.observeConfirmedLightMode(await self.pipeline.confirmedLightMode)
+                self.input.observeConfirmedLightMode(await self.pipeline.confirmedLightMode)
             } catch {
                 self.snapshot = await self.pipeline.snapshot
             }
@@ -992,7 +1081,6 @@ final class AppState: ObservableObject {
         set { presets.profileError = newValue }
     }
     var automaticTaskStatus: String { presets.scheduleStatusText }
-    var memoriesSuspendedByPreset: Bool { presets.memoriesSuspendedByProfile }
 
     func createPreset(name: String) { Task { await presets.createProfile(name: name) } }
     func applyPreset(id: String, edit: Bool = false) {
@@ -1034,38 +1122,28 @@ final class AppState: ObservableObject {
         brightness.endBuiltinBrightnessDrag()
     }
 
-    // MARK: - 快捷键、媒体键与联动记忆（转发至 InputAndRulesCoordinator）
+    // MARK: - 快捷键与媒体键（转发至 InputCoordinator）
 
-    var mediaKeyPermissionGranted: Bool { inputRules.mediaKeyPermissionGranted }
-    var shouldShowMediaKeyPermissionBanner: Bool { inputRules.shouldShowMediaKeyPermissionBanner }
-    var customHotkeys: [ShortcutBinding] { inputRules.customHotkeys }
-    func addCustomHotkey(_ binding: ShortcutBinding = ShortcutBinding(action: .localDimmingToggle)) throws { try inputRules.addCustomHotkey(binding) }
-    func updateCustomHotkey(_ binding: ShortcutBinding) throws { try inputRules.updateCustomHotkey(binding) }
-    func recordCustomHotkey(id: UUID, modifier: String, key: String) throws { try inputRules.recordCustomHotkey(id: id, modifier: modifier, key: key) }
-    func removeCustomHotkey(id: UUID) { inputRules.removeCustomHotkey(id: id) }
+    var mediaKeyPermissionGranted: Bool { input.mediaKeyPermissionGranted }
+    var shouldShowMediaKeyPermissionBanner: Bool { input.shouldShowMediaKeyPermissionBanner }
+    var customHotkeys: [ShortcutBinding] { input.customHotkeys }
+    func addCustomHotkey(_ binding: ShortcutBinding = ShortcutBinding(action: .localDimmingToggle)) throws { try input.addCustomHotkey(binding) }
+    func updateCustomHotkey(_ binding: ShortcutBinding) throws { try input.updateCustomHotkey(binding) }
+    func recordCustomHotkey(id: UUID, modifier: String, key: String) throws { try input.recordCustomHotkey(id: id, modifier: modifier, key: key) }
+    func removeCustomHotkey(id: UUID) { input.removeCustomHotkey(id: id) }
     var mediaBrightnessKeysEnabled: Bool {
-        get { inputRules.mediaBrightnessKeysEnabled }
-        set { inputRules.mediaBrightnessKeysEnabled = newValue }
+        get { input.mediaBrightnessKeysEnabled }
+        set { input.mediaBrightnessKeysEnabled = newValue }
     }
     var mediaVolumeKeysEnabled: Bool {
-        get { inputRules.mediaVolumeKeysEnabled }
-        set { inputRules.mediaVolumeKeysEnabled = newValue }
+        get { input.mediaVolumeKeysEnabled }
+        set { input.mediaVolumeKeysEnabled = newValue }
     }
-
-    var effectiveHdrMemoryEnabled: Bool { inputRules.effectiveHdrMemoryEnabled }
-    var effectiveFreesyncMemoryEnabled: Bool { inputRules.effectiveFreesyncMemoryEnabled }
-    var crosshairGameModeOnly: Bool { inputRules.crosshairGameModeOnly }
-    var hdrMemoryStatusText: String { inputRules.hdrMemoryStatusText }
-    var freesyncMemoryStatusText: String { inputRules.freesyncMemoryStatusText }
-    var crosshairModeStatusText: String { inputRules.crosshairModeStatusText }
 
     func refreshMediaKeyPermissionStatus(userInitiated: Bool = false) {
-        inputRules.refreshMediaKeyPermissionStatus(userInitiated: userInitiated)
+        input.refreshMediaKeyPermissionStatus(userInitiated: userInitiated)
     }
-    func requestMediaKeyPermission() { inputRules.requestMediaKeyPermission() }
-    func toggleHdrMemory(_ enabled: Bool) { inputRules.toggleHdrMemory(enabled) }
-    func toggleFreesyncMemory(_ enabled: Bool) { inputRules.toggleFreesyncMemory(enabled) }
-    func toggleCrosshairGameModeOnly(_ enabled: Bool) { inputRules.toggleCrosshairGameModeOnly(enabled) }
+    func requestMediaKeyPermission() { input.requestMediaKeyPermission() }
 
     // MARK: - 系统工具与日志
 

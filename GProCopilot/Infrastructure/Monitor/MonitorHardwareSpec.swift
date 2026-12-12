@@ -223,6 +223,7 @@ enum MonitorHardwareSpec {
         "g_disp__disp_gamma",
         "g_video__vid_black_stretch",
         "g_video__picture_mode",
+        "g_video__preset_picture_mode",
         "g_fusion_picture__hdmi_rgb_range",
     ]
 
