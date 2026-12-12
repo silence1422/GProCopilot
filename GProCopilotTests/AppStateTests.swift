@@ -16,10 +16,11 @@ final class AppStateTests: XCTestCase {
         return AppState(session: session, defaults: d, isMonitorAttached: { true }, now: now)
     }
 
-    private func eventually(_ condition: @escaping () async -> Bool,
+    private func eventually(timeout: TimeInterval = 5,
+                            _ condition: @escaping () async -> Bool,
                             file: StaticString = #filePath,
                             line: UInt = #line) async {
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(timeout)
         while !(await condition()), Date() < deadline { await Task.yield() }
         let result = await condition()
         XCTAssertTrue(result, file: file, line: line)
@@ -125,11 +126,19 @@ final class AppStateTests: XCTestCase {
         state.hdrDimmingBindingEnabled = true
         await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
         await session.setJniValues(["g_video__picture_mode": "25", "g_video__vid_local_dimming": "0"])
-        await state.pipeline.refresh(.picture)
+        // 连接初始化可能仍有同 scope 刷新在飞行中；`refresh` 会去重返回，
+        // 因此重试到快照真正进入目标域，再等待联动写入。
+        await eventually {
+            await state.pipeline.refresh(.picture)
+            return await state.pipeline.snapshot.signalIsHDR == true
+        }
         await eventually { await session.writes.contains("g_video__vid_local_dimming=3") }
         await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
         await session.setJniValues(["g_video__picture_mode": "64", "g_video__vid_local_dimming": "3"])
-        await state.pipeline.refresh(.picture)
+        await eventually {
+            await state.pipeline.refresh(.picture)
+            return await state.pipeline.snapshot.signalIsHDR == false
+        }
         await eventually { await session.writes.contains("g_video__vid_local_dimming=0") }
     }
 

@@ -213,6 +213,8 @@ actor ControlPipeline {
     private var isVRRTransitionActive = false
     /// 以最后通知的稳定域为基线，避免过渡中的快照刷新吃掉最终 hdrChanged。
     private var lastNotifiedHDR: Bool?
+    /// `lastNotifiedHDR` 是否来自 `video.info` 真实回读；picture_mode 推断值需要二次确认。
+    private var lastNotifiedHDRWasConfirmed = false
 
     func configureVRRReadback(timeoutNanoseconds: UInt64, intervalNanoseconds: UInt64) {
         vrrReadbackTimeoutNanoseconds = timeoutNanoseconds
@@ -357,10 +359,15 @@ actor ControlPipeline {
         guard !isVRRTransitionActive else { return }
         // 新 Agent 必须等本轮真实信号回读，不能在最终 PQ 刷新时重放过渡缓存域。
         if (signalDomainRefreshed || current.signalIsHDR == nil),
-           (current.signalIsHDR != nil || current.pictureMode != nil),
-           lastNotifiedHDR != current.isHDR {
-            lastNotifiedHDR = current.isHDR
-            emit(.hdrChanged(isHDR: current.isHDR))
+           (current.signalIsHDR != nil || current.pictureMode != nil) {
+            let confirmed = current.signalIsHDR != nil
+            // 由 picture_mode 推断的域只是临时值；真实 video.info 回读确认同一域时
+            // 仍要再通知一次，否则监听方会漏掉这次确认（绑定写入不会发生）。
+            if lastNotifiedHDR != current.isHDR || (confirmed && !lastNotifiedHDRWasConfirmed) {
+                lastNotifiedHDR = current.isHDR
+                lastNotifiedHDRWasConfirmed = confirmed
+                emit(.hdrChanged(isHDR: current.isHDR))
+            }
         }
         if previous.pictureMode != current.pictureMode, let newMode = current.pictureMode {
             emit(.pictureModeChanged(old: previous.pictureMode, new: newMode))
@@ -393,6 +400,7 @@ actor ControlPipeline {
                 let prev = _snapshot
                 _snapshot = .empty
                 lastNotifiedHDR = nil
+                lastNotifiedHDRWasConfirmed = false
                 emitSnapshotIfChanged(prev)
             case .connecting, .connected:
                 break
