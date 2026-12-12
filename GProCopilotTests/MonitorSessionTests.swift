@@ -87,6 +87,32 @@ final class MonitorSessionTests: XCTestCase {
         }
     }
 
+    func testFrontSightRefreshSendsFixedCommandAndHonoursCapability() async throws {
+        let mock = MockAgentClientSession()
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        try await session.frontSightRefresh()
+        XCTAssertEqual(mock.sentCommands.last?.0, "frontsight.refresh")
+        XCTAssertEqual(mock.sentCommands.last?.1.isEmpty, true, "命令不带任何参数")
+
+        let legacy = MockAgentClientSession()
+        legacy.serverCaps = ["versionCode": 12, "versionName": "2.0"]
+        let legacySession = MonitorSession(factory: MockFactory(legacy))
+        _ = try await legacySession.connect(to: try makeEndpoint(), credentials: Self.credentials)
+        do {
+            try await legacySession.frontSightRefresh()
+            XCTFail("旧 Agent 未声明 frontSightRefresh 时必须报不支持")
+        } catch {
+            guard case MonitorSessionError.unsupportedCapability = error else {
+                return XCTFail("意外错误 \(error)")
+            }
+        }
+        XCTAssertFalse(legacy.sentCommands.contains { $0.0 == "frontsight.refresh" },
+                       "旧 Agent 不得收到未知命令")
+        XCTAssertTrue(MonitorCapabilities.parse(from: ["frontSightRefresh": 1]).frontSightRefresh)
+        XCTAssertFalse(MonitorCapabilities.parse(from: ["versionCode": 12]).frontSightRefresh)
+    }
+
     func testLightCommandEncodesOptionalParametersAndColdStartTimeout() async throws {
         let mock = MockAgentClientSession()
         let session = MonitorSession(factory: MockFactory(mock))

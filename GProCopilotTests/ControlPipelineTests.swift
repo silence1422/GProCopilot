@@ -2,6 +2,13 @@ import XCTest
 @testable import GProCopilot
 
 final class ControlPipelineTests: XCTestCase {
+    /// 模拟未声明 frontSightRefresh 的旧 Agent。
+    private func legacyCapabilities() -> MonitorCapabilities {
+        var caps = MonitorCapabilities.full
+        caps.frontSightRefresh = false
+        return caps
+    }
+
     private struct LightCall: Equatable {
         let mode: String
         let illumination: Int?
@@ -218,6 +225,15 @@ final class ControlPipelineTests: XCTestCase {
                 throw MonitorSessionError.unsupportedCapability("video.info")
             }
             return videoSignalResponse
+        }
+        var frontSightRefreshCalls = 0
+        var failFrontSightRefresh = false
+        func setFailFrontSightRefresh(_ value: Bool) { failFrontSightRefresh = value }
+        func frontSightRefresh() async throws {
+            frontSightRefreshCalls += 1
+            if failFrontSightRefresh {
+                throw MonitorSessionError.commandFailed("frontsight refresh failed")
+            }
         }
         func getSettings(_ keys: [String]) async throws -> [String: String] {
             settingsReadKeys.append(keys)
@@ -1156,9 +1172,91 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertTrue(settings.contains { $0.0 == "picture_preset_scenario" && $0.1 == "64" })
     }
 
-    func testCrosshairRetriggerRestoresActivePresetInsteadOfPlainGame() async throws {
+    func testCrosshairUsesFrontSightRefreshWithoutPictureModeWrites() async throws {
         let session = FakeSession()
         await session.setConnected()
+        await session.setSettingsResponse([
+            "picture_mode": "64",
+            "picture_preset_scenario": "64",
+        ])
+        await session.setJniResponse([
+            "g_video__picture_mode": "64",
+            "g_video__preset_picture_mode": "64",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.overview)
+
+        try await pipeline.setCrosshair(3)
+
+        let refreshCalls = await session.frontSightRefreshCalls
+        XCTAssertEqual(refreshCalls, 1, "新 Agent 必须调用一次准星刷新")
+        let settings = await session.settingSetCalls
+        XCTAssertEqual(settings.map { $0.0 }, ["front_sight_index"])
+        XCTAssertEqual(settings.map { $0.1 }, ["3"])
+        let jni = await session.jniSetCalls
+        XCTAssertTrue(jni.isEmpty, "新 Agent 路径不得写任何 JNI 画面键")
+        let crosshair = await pipeline.snapshot.crosshair
+        XCTAssertEqual(crosshair, 3)
+    }
+
+    func testCrosshairOffUsesFrontSightRefreshWithoutPictureModeWrites() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse([
+            "picture_mode": "64",
+            "picture_preset_scenario": "64",
+        ])
+        await session.setJniResponse([
+            "g_video__picture_mode": "64",
+            "g_video__preset_picture_mode": "64",
+        ])
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.overview)
+
+        try await pipeline.setCrosshair(0)
+
+        let refreshCalls = await session.frontSightRefreshCalls
+        XCTAssertEqual(refreshCalls, 1)
+        let settings = await session.settingSetCalls
+        XCTAssertEqual(settings.map { $0.0 }, ["front_sight_index"])
+        XCTAssertEqual(settings.map { $0.1 }, ["0"])
+        let jni = await session.jniSetCalls
+        XCTAssertTrue(jni.isEmpty)
+    }
+
+    func testFrontSightRefreshFailureKeepsSettingWithoutPictureModeFallback() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setSettingsResponse([
+            "picture_mode": "64",
+            "picture_preset_scenario": "64",
+        ])
+        await session.setJniResponse([
+            "g_video__picture_mode": "64",
+            "g_video__preset_picture_mode": "64",
+        ])
+        await session.setFailFrontSightRefresh(true)
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureCrosshairRetriggerDelay(0)
+        await pipeline.refresh(.overview)
+
+        try await pipeline.setCrosshair(2)
+
+        let refreshCalls = await session.frontSightRefreshCalls
+        XCTAssertEqual(refreshCalls, 1)
+        let settings = await session.settingSetCalls
+        XCTAssertEqual(settings.map { $0.0 }, ["front_sight_index"])
+        let jni = await session.jniSetCalls
+        XCTAssertTrue(jni.isEmpty, "刷新失败也不得回退到会黑屏的画面模式写入")
+        let crosshair = await pipeline.snapshot.crosshair
+        XCTAssertEqual(crosshair, 2)
+    }
+
+    func testCrosshairRetriggerRestoresActivePresetInsteadOfPlainGame() async throws {
+        let session = FakeSession()
+        await session.setConnected(legacyCapabilities())
         await session.setSettingsResponse([
             "picture_mode": "64",
             "picture_preset_scenario": "64",
@@ -1188,7 +1286,7 @@ final class ControlPipelineTests: XCTestCase {
 
     func testCrosshairRetriggerUsesHDRGameModeWhenNoPresetIsActive() async throws {
         let session = FakeSession()
-        await session.setConnected()
+        await session.setConnected(legacyCapabilities())
         await session.setSettingsResponse([
             "picture_mode": "16",
             "picture_preset_scenario": "14",
@@ -1216,7 +1314,7 @@ final class ControlPipelineTests: XCTestCase {
 
     func testCrosshairHDRRetriggerNeverWritesSDRStandardMode() async throws {
         let session = FakeSession()
-        await session.setConnected()
+        await session.setConnected(legacyCapabilities())
         await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
         await session.setSettingsResponse(["picture_mode": "25", "picture_preset_scenario": "25"])
         await session.setJniResponse([
@@ -1593,6 +1691,7 @@ final class ControlPipelineTests: XCTestCase {
 
     func testCrosshairRestoreCannotOvertakeModeChangedDuringSignalRead() async throws {
         let (session, pipeline) = await makePausedVRRFixture()
+        await session.setConnected(legacyCapabilities())
         await pipeline.configureCrosshairRetriggerDelay(0)
         await pipeline.refresh(.overview)
         let paused = expectation(description: "crosshair final signal read")
@@ -2049,7 +2148,7 @@ final class ControlPipelineTests: XCTestCase {
     /// 信号域与缓存不一致时，准星重触发不得强行切换/恢复旧域模式。
     func testCrosshairRetriggerSkippedWhenSignalDomainMismatch() async throws {
         let session = FakeSession()
-        await session.setConnected()
+        await session.setConnected(legacyCapabilities())
         await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
         await session.setJniResponse([
             "g_video__picture_mode": "25",

@@ -9,8 +9,8 @@
 
 ## 当前产物：Agent 2.0（versionCode 12）
 
-- APK、`agent_version.txt` 与源码 `version.properties` 已对齐 **versionCode 12 / versionName 2.0**，包含游戏子场景、HDMI/DP 组合 VRR 状态写入与只读 `video.info` 真实 HDR/SDR 信号域查询。
-- 正式 APK SHA-256：`aa5724811861f9b04eb69a7ae29da8a733628b84cf6ef420ff5a8f974c1146ad`。
+- APK、`agent_version.txt` 与源码 `version.properties` 已对齐 **versionCode 12 / versionName 2.0**，包含游戏子场景、HDMI/DP 组合 VRR 状态写入、只读 `video.info` 真实 HDR/SDR 信号域查询，以及 `frontsight.refresh` 准星刷新（仅向 `com.xiaomi.mitv.tvplayer` 发送固定定向广播，不触碰 `picture_mode`，切换准星不再黑屏）。
+- 正式 APK SHA-256：`80d44c4eb51a4ce203db21d0a651c40adb6f7c768fca2890b2bf47240317a76d`。
 - 已交付产物通过 `verify_agent.sh release Resources/release_runtime` 的签名、正式包名、版本与既有公开证书指纹校验；无正式私钥的本地构建与日常 CI 可直接使用本目录产物。
 
 ## 何时需要更新此目录

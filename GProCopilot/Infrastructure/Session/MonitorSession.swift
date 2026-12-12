@@ -254,6 +254,11 @@ actor MonitorSession: MonitorSessionProtocol {
         return VideoSignalInfo(hdrType: number.intValue, isHDR: isHDR)
     }
 
+    func frontSightRefresh() async throws {
+        try requireCapability(\.frontSightRefresh, name: "frontsight.refresh")
+        _ = try await send("frontsight.refresh", params: [:], timeout: 5.0)
+    }
+
     func jniSet(_ key: String, value: Int, upd: Int = 3) async throws {
         try requireCapability(\.jniWrite, name: "jni.set")
         let result = try await send(

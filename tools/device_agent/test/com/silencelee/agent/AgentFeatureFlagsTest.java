@@ -9,6 +9,7 @@ public final class AgentFeatureFlagsTest {
 
     public static void main(String[] args) {
         check(AgentFeatureFlags.isDeclared("videoSignal"), "hello 声明 videoSignal");
+        check(AgentFeatureFlags.isDeclared("frontSightRefresh"), "hello 声明 frontSightRefresh");
         check(AgentFeatureFlags.isDeclared(VideoSignalSpec.CAPABILITY), "能力名与规格一致");
         check(AgentFeatureFlags.isDeclared("jniExec"), "保留既有 jniExec");
         check(AgentFeatureFlags.isDeclared("systemSettings"), "保留既有 systemSettings");

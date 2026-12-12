@@ -20,6 +20,7 @@ public final class AgentFeatureFlags {
             "usbCControl",
             "systemSettings",
             "videoSignal",
+            "frontSightRefresh",
     };
 
     private AgentFeatureFlags() {

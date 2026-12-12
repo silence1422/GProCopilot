@@ -670,6 +670,14 @@ public class AgentService extends Service {
                         .put("transact", result.transact)
                         .put("note", result.note);
             }
+            case FrontSightRefreshSpec.COMMAND: {
+                // 目标固定，不接受 action/package/extra：仅让 tvplayer 重读 front_sight_index
+                // 并刷新准星悬浮层，不触碰画面模式。
+                Intent frontSight = new Intent(FrontSightRefreshSpec.ACTION);
+                frontSight.setPackage(FrontSightRefreshSpec.PACKAGE);
+                sendBroadcast(frontSight);
+                return new JSONObject().put("ok", true);
+            }
             case "video.info": {
                 TvServiceJni.Result result = tvServiceJni.videoInfo();
                 VideoSignalSpec.Signal signal = VideoSignalSpec.parse(

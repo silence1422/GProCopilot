@@ -17,6 +17,9 @@ struct MonitorCapabilities: Equatable, Sendable {
     var systemSettings: Bool = false
     /// 只读信号域探测（HDR / SDR）。旧 Agent 不支持时，跨域写回一律放弃。
     var videoSignal: Bool = false
+    /// 准星刷新：写 `front_sight_index` 后让 tvplayer 重读并更新悬浮层。
+    /// 旧 Agent 不支持时回退到画面模式往返（会黑屏）。
+    var frontSightRefresh: Bool = false
 
     static let none = MonitorCapabilities()
 
@@ -32,9 +35,9 @@ struct MonitorCapabilities: Equatable, Sendable {
         soundEffect: true,
         usbCControl: true,
         systemSettings: true,
-        videoSignal: true
+        videoSignal: true,
+        frontSightRefresh: true
     )
-
     /// 缺失的字段按“支持”处理：旧 Agent 不应因为少了某个开关位而被禁用。
     static func parse(from map: [String: Any]?) -> MonitorCapabilities {
         guard let map else { return .full }
@@ -76,7 +79,8 @@ struct MonitorCapabilities: Equatable, Sendable {
             soundEffect: optionalFlag("soundEffect"),
             usbCControl: optionalFlag("usbCControl"),
             systemSettings: optionalFlag("systemSettings"),
-            videoSignal: optionalFlag("videoSignal")
+            videoSignal: optionalFlag("videoSignal"),
+            frontSightRefresh: optionalFlag("frontSightRefresh")
         )
     }
 }
@@ -214,6 +218,8 @@ protocol MonitorSessionProtocol: Sendable {
     func jniSet(_ key: String, value: Int, upd: Int) async throws
     /// 只读查询当前输入信号真实的 HDR 域；旧 Agent 不支持时抛 unsupportedCapability。
     func videoSignalInfo() async throws -> VideoSignalInfo
+    /// 写 `front_sight_index` 后刷新 tvplayer 的准星悬浮层；旧 Agent 不支持时抛错。
+    func frontSightRefresh() async throws
     func jniColorGains(red: Int, green: Int, blue: Int) async throws
     func jniHdrToneMapping(_ value: Int, upd: Int) async throws
     func setColorfulLed(mode: String, illumination: Int?, colorTemp: Int?, colorValue: Int?) async throws
@@ -231,6 +237,10 @@ extension MonitorSessionProtocol {
 
     func videoSignalInfo() async throws -> VideoSignalInfo {
         throw MonitorSessionError.unsupportedCapability("video.info")
+    }
+
+    func frontSightRefresh() async throws {
+        throw MonitorSessionError.unsupportedCapability("frontsight.refresh")
     }
 
     func getSettings(_ keys: [String], namespace: String) async throws -> [String: String] {

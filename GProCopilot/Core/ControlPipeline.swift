@@ -1528,6 +1528,15 @@ actor ControlPipeline {
         do {
             try await session.setSetting("front_sight_index", value: String(value))
             guard isCrosshairRequestValid(context, version: ver) else { return }
+            let caps = await session.state.capabilities
+            guard isCrosshairRequestValid(context, version: ver) else { return }
+            if caps.frontSightRefresh {
+                // 原生等价路径：准星悬浮层由 tvplayer 进程内维护，写 Settings 后
+                // 用固定广播让它重读 index。绝不经过 picture_mode，因此不会黑屏。
+                try? await session.frontSightRefresh()
+                return
+            }
+            // 旧 Agent 兼容：固件只能靠“标准 → 游戏”强制刷新 OSD 准星。
             let signalHDR = await currentSignalIsHDR()
             guard isCrosshairRequestValid(context, version: ver) else { return }
             let domainMatches = signalHDR == nil || signalHDR == _snapshot.isHDR
