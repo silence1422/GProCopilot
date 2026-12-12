@@ -25,6 +25,114 @@ final class AppStateTests: XCTestCase {
         XCTAssertTrue(result, file: file, line: line)
     }
 
+    // MARK: - 跨域拒绝的 UI 收敛
+
+    /// 快照滞留 HDR（pictureMode=15）、真实信号 SDR 时点击 HDR 标准：
+    /// 必须零写入、错误可见，且快照收敛到 SDR 让按钮分组切回。
+    func testSetModeCrossDomainFailureIsSurfacedAndConvergesToSDR() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected(capabilities: MonitorCapabilities(
+            versionCode: 10, jniRead: true, jniWrite: true, videoSignal: false))
+        await session.setSettings(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniValues([
+            "g_video__picture_mode": "25",
+            "g_video__preset_picture_mode": "25",
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+        ])
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
+        let state = makeState(session)
+        await eventually { state.isConnected }
+        state.onNativePageAppear(.picture)
+        await eventually { state.snapshot.pictureMode == 15 }
+        XCTAssertTrue(state.snapshot.isHDR, "前置条件：快照因滞留 pictureMode 认为 HDR")
+        XCTAssertNil(state.snapshot.signalIsHDR)
+
+        state.setMode(22) // HDR 标准
+
+        await eventually { state.pictureModeErrorMessage != nil }
+        XCTAssertFalse(state.snapshot.isHDR, "拒绝后必须收敛到真实 SDR 域")
+        XCTAssertEqual(state.snapshot.signalIsHDR, false)
+        let writes = await session.writes
+        XCTAssertFalse(writes.contains { $0.hasPrefix("g_video__picture_mode") },
+                       "跨域拒绝不得写入 picture_mode：\(writes)")
+        XCTAssertFalse(writes.contains { $0.hasPrefix("picture_mode=") },
+                       "跨域拒绝不得写入 picture_mode setting：\(writes)")
+    }
+
+    /// 游戏操作不能抹掉概览/显示页尚未处理的模式错误。
+    func testGameOperationDoesNotClearPictureModeError() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
+        await session.setSettings(["mitv.tvplayer.hdmi.last.source": "29"])
+        await session.setJniValues([
+            "g_fusion_picture__dp_edid_version": "2",
+            "g_video__dp_adaptive_sync": "0",
+        ])
+        let state = makeState(session)
+        await eventually { state.isConnected }
+        state.setMode(22)
+        await eventually { state.pictureModeErrorMessage != nil }
+        let error = state.pictureModeErrorMessage
+        state.setFreesync(true)
+        XCTAssertEqual(state.pictureModeErrorMessage, error)
+    }
+
+    func testScopedErrorsAreDismissibleAndEachEntryClearsOnlyItsOwnError() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
+        await session.setSettings(["mitv.tvplayer.hdmi.last.source": "29"])
+        await session.setJniValues([
+            "g_fusion_picture__dp_edid_version": "2", "g_video__dp_adaptive_sync": "0",
+        ])
+        await session.setFailWrites(true)
+        let state = makeState(session)
+        await eventually { state.isConnected }
+        state.setMode(22)
+        await eventually { state.pictureModeErrorMessage != nil }
+        let pictureError = state.pictureModeErrorMessage
+        state.setFreesync(true)
+        await eventually { state.gameControlErrorMessage != nil }
+        for action: () -> Void in [
+            { state.setMode320(true) },
+            { state.setFreesync(true) },
+            { state.setGamePreset(.fps) },
+        ] {
+            action()
+            XCTAssertNil(state.gameControlErrorMessage, "入口必须同步清空本页旧错误")
+            XCTAssertEqual(state.pictureModeErrorMessage, pictureError)
+            await eventually { state.gameControlErrorMessage != nil }
+        }
+        let gameError = state.gameControlErrorMessage
+        state.setMode(22)
+        XCTAssertNil(state.pictureModeErrorMessage)
+        XCTAssertEqual(state.gameControlErrorMessage, gameError)
+        await eventually { state.pictureModeErrorMessage != nil }
+        state.dismissGameControlError()
+        XCTAssertNil(state.gameControlErrorMessage)
+        XCTAssertNotNil(state.pictureModeErrorMessage)
+        state.dismissPictureModeError()
+        XCTAssertNil(state.pictureModeErrorMessage)
+    }
+
+    func testAppStateRoutesRealSignalEventsToExplicitDimmingBinding() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = makeState(session)
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+        state.hdrDimmingBindingEnabled = true
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await session.setJniValues(["g_video__picture_mode": "25", "g_video__vid_local_dimming": "0"])
+        await state.pipeline.refresh(.picture)
+        await eventually { await session.writes.contains("g_video__vid_local_dimming=3") }
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 0, isHDR: false))
+        await session.setJniValues(["g_video__picture_mode": "64", "g_video__vid_local_dimming": "3"])
+        await state.pipeline.refresh(.picture)
+        await eventually { await session.writes.contains("g_video__vid_local_dimming=0") }
+    }
+
     // MARK: - 导航与页面分区
 
     func testSevenPagesPartitionAndDeepLinks() {
@@ -161,24 +269,24 @@ final class AppStateTests: XCTestCase {
             await session.setConnected()
             await session.setSettings(["atmosphere_light_switcher_pm2": "2"])
             let state = makeState(session)
-            state.inputRules.showHUD = { _, _ in }
+            state.input.showHUD = { _, _ in }
             await eventually { state.isConnected }
             state.onNativePageAppear(.light)
             await eventually { state.snapshot.lightMode == 2 && state.loadingPages.isEmpty }
-            await state.inputRules.triggerCustomHotkey(.ambientLightToggle)
+            await state.input.triggerCustomHotkey(.ambientLightToggle)
             await eventually { state.snapshot.lightMode == 4 }
             await session.holdLightWrites()
             await session.setFailWrites(true)
             let attempt = Task {
                 if useUI { state.setLightMode(0) }
-                else { await state.inputRules.triggerCustomHotkey(.ambientLightCycle) }
+                else { await state.input.triggerCustomHotkey(.ambientLightCycle) }
             }
             await eventually { state.snapshot.lightMode == 0 }
             await session.releaseLightWrites()
             await attempt.value
             await eventually { state.snapshot.lightMode == 4 }
             await session.setFailWrites(false)
-            await state.inputRules.triggerCustomHotkey(.ambientLightToggle)
+            await state.input.triggerCustomHotkey(.ambientLightToggle)
             await eventually { state.snapshot.lightMode != 4 }
             let modes = await session.writes.filter { $0.hasPrefix("light=") }
             XCTAssertEqual(modes, ["light=off", "light=solid"],
@@ -395,6 +503,9 @@ final class AppStateTests: XCTestCase {
         }
         let writesAfterConnect = await session.writes
         XCTAssertFalse(writesAfterConnect.contains(where: { $0.hasPrefix("volume=") }))
+        XCTAssertTrue(writesAfterConnect.allSatisfy {
+            $0.hasPrefix("backlight=") || $0.hasPrefix("ramp=") || $0.hasPrefix("mute=")
+        }, "未配置方案/绑定时连接初始化只能恢复音量、背光、静音，不得写入模式/EDID：\(writesAfterConnect)")
 
         // 切页与刷新不触发重复恢复。
         let countBeforeSwitch = writesAfterConnect.count
@@ -536,4 +647,82 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(state.snapshot.backlight, 55,
                        "松手提交时应立即更新全局快照")
     }
+
+    // MARK: - 游戏子场景与事务级写入
+
+    func testGamePresetSelectionOnlyHighlightsInGameAndSwitchesDirectly() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setSettings([
+            "mitv.tvplayer.hdmi.last.source": "29",
+            "picture_mode": "14",
+            "picture_preset_scenario": "14",
+        ])
+        await session.setJniValues([
+            "g_video__picture_mode": "14",
+            "g_video__preset_picture_mode": "14",
+            "g_fusion_picture__dp_edid_version": "2",
+            "g_video__dp_adaptive_sync": "0",
+        ])
+        let state = makeState(session)
+        await eventually { state.isConnected }
+        state.onNativePageAppear(.game)
+        await eventually { state.snapshot.pictureMode != nil }
+        XCTAssertNil(state.snapshot.gamePreset, "非游戏模式不应高亮任何子模式")
+
+        state.setGamePreset(.rpg)
+        await eventually { await session.writes.contains("g_video__preset_picture_mode=65") }
+        await eventually { state.snapshot.gamePreset == .rpg }
+        XCTAssertEqual(state.snapshot.pictureMode, 4,
+                       "概览页仍应归类为游戏主模式")
+    }
+
+    func testGamePresetHighlightsActivePresetWhenInGameMode() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setSettings([
+            "mitv.tvplayer.hdmi.last.source": "23",
+            "picture_mode": "64",
+            "picture_preset_scenario": "64",
+        ])
+        await session.setJniValues([
+            "g_video__picture_mode": "64",
+            "g_video__preset_picture_mode": "64",
+            "g_fusion_picture__hdmi_edid_version": "1",
+            "g_video__freesync_switch": "0",
+        ])
+        let state = makeState(session)
+        await eventually { state.isConnected }
+        state.onNativePageAppear(.game)
+        await eventually { state.snapshot.gamePreset == .fps }
+        XCTAssertEqual(state.snapshot.pictureMode, 4,
+                       "概览页仍归入游戏主模式")
+    }
+
+    func testFailedFreesyncWriteSurfacesGameError() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setSettings([
+            "mitv.tvplayer.hdmi.last.source": "29",
+            "picture_mode": "14",
+            "picture_preset_scenario": "14",
+        ])
+        await session.setJniValues([
+            "g_video__picture_mode": "14",
+            "g_video__preset_picture_mode": "14",
+            "g_fusion_picture__dp_edid_version": "2",
+            "g_video__dp_adaptive_sync": "0",
+        ])
+        await session.setFailWrites(true)
+        let state = makeState(session)
+        await eventually { state.isConnected }
+        state.onNativePageAppear(.game)
+        await eventually { state.snapshot.pictureMode != nil }
+
+        state.setFreesync(true)
+
+        await eventually { state.gameControlErrorMessage != nil }
+        XCTAssertNil(state.pictureModeErrorMessage)
+    }
+
 }

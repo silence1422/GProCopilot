@@ -13,12 +13,11 @@ enum AppPreferenceKey {
     static let mediaBrightness = "gpro.input.mediaBrightness"
     static let mediaVolume = "gpro.input.mediaVolume"
 
-    // MARK: - 智能联动规则
-    static let hdrDimmingMemory = "gpro.rules.hdrDimmingMemory"
-    static let hdrDimmingEnabled = "gpro.rules.hdrDimmingEnabled"
-    static let freesyncMemory = "gpro.rules.freesyncMemory"
-    static let freesyncEnabled = "gpro.rules.freesyncEnabled"
-    static let crosshairGameOnly = "gpro.rules.crosshairGameOnly"
+    // MARK: - 显式控件绑定（不继承已废弃的 gpro.rules.* 隐式记忆）
+    static let synchronizeVRRSwitches = "gpro.binding.synchronizeVRRSwitches"
+    static let hdrDimmingBindingEnabled = "gpro.binding.hdrDimmingEnabled"
+    static let hdrDimmingHDRLevel = "gpro.binding.hdrDimmingHDRLevel"
+    static let hdrDimmingSDRLevel = "gpro.binding.hdrDimmingSDRLevel"
 
     // MARK: - 亮度跟随
     static let brightnessSyncEnabled = "gpro.sync.enabled"

@@ -1,10 +1,10 @@
 import AppKit
 import Foundation
 
-/// 负责全局快捷键、硬件媒体亮度/音量键拦截与 HUD/OSD 反馈，以及
-/// HDR 控光记忆、FreeSync 模式记忆、准星仅游戏模式等联动规则。
+/// 负责全局快捷键、硬件媒体亮度/音量键拦截与 HUD/OSD 反馈。
+/// 不包含画质/VRR 自动记忆规则。
 @MainActor
-final class InputAndRulesCoordinator: ObservableObject {
+final class InputCoordinator: ObservableObject {
     // MARK: - 快捷键与媒体键配置
 
     @Published private(set) var customHotkeys: [ShortcutBinding]
@@ -23,18 +23,6 @@ final class InputAndRulesCoordinator: ObservableObject {
         }
     }
 
-    // MARK: - 记忆规则配置
-
-    @Published var hdrMemoryEnabled: Bool {
-        didSet { defaults.set(hdrMemoryEnabled, forKey: AppPreferenceKey.hdrDimmingEnabled) }
-    }
-    @Published var freesyncMemoryEnabled: Bool {
-        didSet { defaults.set(freesyncMemoryEnabled, forKey: AppPreferenceKey.freesyncEnabled) }
-    }
-    @Published var crosshairGameModeOnly: Bool {
-        didSet { defaults.set(crosshairGameModeOnly, forKey: AppPreferenceKey.crosshairGameOnly) }
-    }
-
     var onLog: ((LogLevel, String) -> Void)?
     var showHUD: (String, String) -> Void = { TopCapsuleHUD.shared.showStatus(title: $0, value: $1) }
     /// 自动匹配关键字（EDID 产品名 + 已识别机型名 + 注册表产品名）。
@@ -46,7 +34,6 @@ final class InputAndRulesCoordinator: ObservableObject {
     /// 目标显示器是否通过线缆挂载到本机；媒体键只在挂载时接管，避免误控其他外接屏。
     var isTargetAttachedProvider: (@MainActor () -> Bool)?
     var isBrightnessSyncActiveProvider: (@MainActor () -> Bool)?
-    var memoriesSuspendedProvider: (@MainActor () -> Bool)?
     var onUserBacklightAdjusted: ((Int) -> Void)?
 
     private let pipeline: ControlPipeline
@@ -69,10 +56,6 @@ final class InputAndRulesCoordinator: ObservableObject {
         self.customHotkeys = Self.loadJSON([ShortcutBinding].self, key: AppPreferenceKey.shortcuts, from: defaults) ?? []
         self.mediaBrightnessKeysEnabled = defaults.bool(forKey: AppPreferenceKey.mediaBrightness)
         self.mediaVolumeKeysEnabled = defaults.bool(forKey: AppPreferenceKey.mediaVolume)
-
-        self.hdrMemoryEnabled = defaults.bool(forKey: AppPreferenceKey.hdrDimmingEnabled)
-        self.freesyncMemoryEnabled = defaults.bool(forKey: AppPreferenceKey.freesyncEnabled)
-        self.crosshairGameModeOnly = defaults.bool(forKey: AppPreferenceKey.crosshairGameOnly)
 
         wireInputHandlers()
     }
@@ -293,7 +276,6 @@ final class InputAndRulesCoordinator: ObservableObject {
                 let current = min(max(snap.localDimming ?? 0, 0), 3)
                 let next = action == .localDimmingToggle ? (current == 0 ? 3 : 0) : (current + 1) % 4
                 try await pipeline.setLocalDimming(next)
-                recordLocalDimmingForCurrentHDR(next, isHDR: snap.isHDR)
                 showHUD("精密控光", ["关", "低", "中", "高"][next])
             case .ambientLightToggle, .ambientLightCycle:
                 let current = snap.lightMode ?? 4
@@ -308,7 +290,7 @@ final class InputAndRulesCoordinator: ObservableObject {
     private func performWrite(_ work: @escaping () async throws -> Void) {
         Task {
             do { try await work() }
-            catch { onLog?(.error, "输入或智能规则写入失败 \(error.localizedDescription)") }
+            catch { onLog?(.error, "输入写入失败 \(error.localizedDescription)") }
         }
     }
 
@@ -341,101 +323,6 @@ final class InputAndRulesCoordinator: ObservableObject {
                                        fraction: next ? 0 : MediaKeyLevels.fraction(currentVolume),
                                        valueText: next ? "静音" : "\(currentVolume)%")
         performWrite { [self] in try await pipeline.setMuted(next) }
-    }
-
-    // MARK: - 联动记忆规则
-
-    var effectiveHdrMemoryEnabled: Bool {
-        hdrMemoryEnabled && !(memoriesSuspendedProvider?() ?? false)
-    }
-
-    var effectiveFreesyncMemoryEnabled: Bool {
-        freesyncMemoryEnabled && !(memoriesSuspendedProvider?() ?? false)
-    }
-
-    var hdrMemoryStatusText: String {
-        if memoriesSuspendedProvider?() ?? false { return "预设写入中，记忆暂时暂停" }
-        guard hdrMemoryEnabled else { return "已关闭" }
-        let map = localDimmingMemory()
-        let names = ["关", "低", "中", "高"]
-        let sdr = map["sdr"].map { names[min(max($0, 0), 3)] } ?? "未记录"
-        let hdr = map["hdr"].map { names[min(max($0, 0), 3)] } ?? "未记录"
-        return "SDR \(sdr) · HDR \(hdr)"
-    }
-
-    var freesyncMemoryStatusText: String {
-        if memoriesSuspendedProvider?() ?? false { return "预设写入中，记忆暂时暂停" }
-        guard freesyncMemoryEnabled else { return "已关闭" }
-        let count = freesyncMemory().count
-        return count == 0 ? "已开启（等待记录）" : "已记录 \(count) 个模式"
-    }
-
-    var crosshairModeStatusText: String {
-        crosshairGameModeOnly ? "仅游戏模式生效（非游戏模式自动关闭）" : "任意模式可用"
-    }
-
-    func toggleHdrMemory(_ enabled: Bool) { hdrMemoryEnabled = enabled }
-    func toggleFreesyncMemory(_ enabled: Bool) { freesyncMemoryEnabled = enabled }
-    func toggleCrosshairGameModeOnly(_ enabled: Bool) { crosshairGameModeOnly = enabled }
-
-    func recordLocalDimmingForCurrentHDR(_ value: Int, isHDR: Bool) {
-        guard effectiveHdrMemoryEnabled else { return }
-        var map = localDimmingMemory()
-        map[isHDR ? "hdr" : "sdr"] = value
-        if let data = try? JSONEncoder().encode(map) {
-            defaults.set(data, forKey: AppPreferenceKey.hdrDimmingMemory)
-        }
-    }
-
-    func recordFreesyncForCurrentMode(_ enabled: Bool, pictureMode: Int?) {
-        guard effectiveFreesyncMemoryEnabled, let pictureMode else { return }
-        var map = freesyncMemory()
-        map[String(pictureMode)] = enabled
-        if let data = try? JSONEncoder().encode(map) {
-            defaults.set(data, forKey: AppPreferenceKey.freesyncMemory)
-        }
-    }
-
-    func handlePipelineEvent(_ event: PipelineEvent, snapshot: MonitorSnapshot) {
-        guard canControlProvider?() ?? false else { return }
-        switch event {
-        case .hdrChanged(let isHDR):
-            guard effectiveHdrMemoryEnabled,
-                  let wanted = localDimmingMemory()[isHDR ? "hdr" : "sdr"],
-                  snapshot.localDimming != wanted else { return }
-            let names = ["关", "低", "中", "高"]
-            let label = names[min(max(wanted, 0), 3)]
-            onLog?(.info, "\(isHDR ? "HDR" : "SDR") 精密控光记忆: \(label)")
-            TopCapsuleHUD.shared.showStatus(symbol: "square.stack.3d.up.fill",
-                                            title: "\(isHDR ? "HDR" : "SDR") 精密控光",
-                                            value: label)
-            performWrite { [self] in try await pipeline.setLocalDimming(wanted) }
-
-        case .pictureModeChanged(_, let newMode):
-            if effectiveFreesyncMemoryEnabled,
-               let wanted = freesyncMemory()[String(newMode)],
-               snapshot.freesync != wanted {
-                onLog?(.info, "FreeSync 模式记忆: \(wanted ? "开" : "关")")
-                performWrite { [self] in try await pipeline.setFreesync(wanted) }
-            }
-            if crosshairGameModeOnly,
-               !MonitorHardwareSpec.isGamePictureMode(newMode),
-               let cross = snapshot.crosshair, cross != 0 {
-                onLog?(.info, "离开游戏模式，自动关闭准星")
-                performWrite { [self] in try await pipeline.setCrosshair(0) }
-            }
-
-        case .log, .deviceBacklightChanged, .pictureEditedByUser:
-            break
-        }
-    }
-
-    private func localDimmingMemory() -> [String: Int] {
-        Self.loadJSON([String: Int].self, key: AppPreferenceKey.hdrDimmingMemory, from: defaults) ?? [:]
-    }
-
-    private func freesyncMemory() -> [String: Bool] {
-        Self.loadJSON([String: Bool].self, key: AppPreferenceKey.freesyncMemory, from: defaults) ?? [:]
     }
 
     private static func loadJSON<T: Decodable>(_ type: T.Type, key: String, from defaults: UserDefaults) -> T? {

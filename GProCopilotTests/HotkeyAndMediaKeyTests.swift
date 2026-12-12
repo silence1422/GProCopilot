@@ -195,7 +195,7 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
     @MainActor
     func testIndependentModeBrightnessKeyRoutingExcludesBuiltinScreen() {
         // 鼠标在小米外接屏 -> 拦截并路由给外接屏
-        let onExternal = InputAndRulesCoordinator.isMouseOnTargetMonitor(
+        let onExternal = InputCoordinator.isMouseOnTargetMonitor(
             screenDisplayID: 2,
             isBuiltin: false,
             screenName: "Mi Monitor",
@@ -206,7 +206,7 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
         XCTAssertTrue(shouldIntercept(.brightnessUp, syncActive: false, mouseOnMonitor: onExternal))
 
         // 鼠标在内建屏 -> 即使 keywords 为空也严格放行给 macOS，避免与系统原生亮度控制冲突
-        let onBuiltin = InputAndRulesCoordinator.isMouseOnTargetMonitor(
+        let onBuiltin = InputCoordinator.isMouseOnTargetMonitor(
             screenDisplayID: 1,
             isBuiltin: true,
             screenName: "Built-in Retina Display",

@@ -354,8 +354,6 @@ final class DisplayProfileTests: XCTestCase {
         await coordinator.applyProfile(id: id)
         XCTAssertNil(coordinator.profileError)
         XCTAssertEqual(coordinator.activeProfileID, id)
-        // 应用完成后，智能记忆规则不得被永久锁死
-        XCTAssertFalse(coordinator.memoriesSuspendedByProfile)
 
         // 连接断开时执行定时任务检查必须静默跳过，不产生错误
         await session.setState(.disconnected)
@@ -432,7 +430,6 @@ final class DisplayProfileTests: XCTestCase {
         // 先激活用户预设「日间」，进入「夜间」定时窗口后切到「夜间」，离开窗口后应切回「日间」
         await coordinator.applyProfile(id: dayID)
         XCTAssertEqual(coordinator.activeProfileID, dayID)
-        XCTAssertFalse(coordinator.memoriesSuspendedByProfile)
 
         coordinator.saveScheduleRule(ProfileScheduleRule(
             profileID: nightID,
@@ -447,7 +444,6 @@ final class DisplayProfileTests: XCTestCase {
         await coordinator.checkScheduleRules(at: outWindow)
         XCTAssertEqual(coordinator.activeProfileID, dayID)
         XCTAssertNil(coordinator.configuration.session)
-        XCTAssertFalse(coordinator.memoriesSuspendedByProfile)
     }
 
     @MainActor
