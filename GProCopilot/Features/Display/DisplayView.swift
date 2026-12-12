@@ -26,6 +26,16 @@ struct DisplayView: View {
                 }
             }
 
+            if let error = state.pictureModeErrorMessage {
+                StatusBanner(
+                    title: "画面模式未生效",
+                    message: error,
+                    level: .warning,
+                    actionTitle: "关闭",
+                    action: state.dismissPictureModeError
+                )
+            }
+
             presetBar
 
             OverviewPair {
@@ -203,6 +213,26 @@ struct DisplayView: View {
                     selection: state.localDimmingBinding,
                     isEnabled: state.monitorControlAllowed
                 )
+
+                CardDivider()
+                ControlToggle(
+                    title: "随 HDR 状态切换精密控光",
+                    systemImage: "link",
+                    isOn: $state.hdrDimmingBindingEnabled
+                )
+                .help("按真实输入信号切换档位；开启选项本身不写入，修改当前域档位时同步")
+                if state.hdrDimmingBindingEnabled {
+                    ControlPicker(
+                        title: "HDR 开启时",
+                        options: ControlOptionCatalog.Picture.localDimming.filter { $0.value != 0 },
+                        selection: $state.hdrDimmingHDRLevel
+                    )
+                    ControlPicker(
+                        title: "非 HDR 时",
+                        options: ControlOptionCatalog.Picture.localDimming,
+                        selection: $state.hdrDimmingSDRLevel
+                    )
+                }
 
                 if state.showHdrToneMapping {
                     ControlPicker(

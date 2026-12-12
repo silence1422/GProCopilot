@@ -31,10 +31,11 @@ struct SegmentedModePicker: View {
     }
 }
 
-private struct ModeChoiceButton: View {
+struct ModeChoiceButton: View {
     let choice: ModeChoice
     let selected: Bool
     let isEnabled: Bool
+    var stacked = false
     let action: () -> Void
 
     @State private var hovering = false
@@ -43,14 +44,18 @@ private struct ModeChoiceButton: View {
         Button {
             action()
         } label: {
-            HStack(spacing: 7) {
+            let layout = stacked
+                ? AnyLayout(VStackLayout(spacing: 6))
+                : AnyLayout(HStackLayout(spacing: 7))
+            layout {
                 Image(systemName: choice.systemImage)
                     .font(.system(size: 14, weight: .medium))
                 Text(choice.label)
                     .font(AppTypography.controlLabel)
                     .lineLimit(1)
             }
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, minHeight: stacked ? 48 : nil)
+            .padding(.horizontal, stacked ? 4 : 0)
             .padding(.vertical, 9)
             .foregroundStyle(selected ? Color.white : AppColors.primaryText)
             .background {
@@ -70,6 +75,7 @@ private struct ModeChoiceButton: View {
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.14), value: selected)
         .animation(.easeOut(duration: 0.12), value: hovering)
+        .accessibilityLabel(choice.label)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

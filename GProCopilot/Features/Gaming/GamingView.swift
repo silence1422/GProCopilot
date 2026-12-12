@@ -18,12 +18,67 @@ struct GamingView: View {
                 )
             }
 
+            if let error = state.gameControlErrorMessage {
+                StatusBanner(
+                    title: "写入未确认",
+                    message: error,
+                    level: .warning,
+                    actionTitle: "关闭",
+                    action: state.dismissGameControlError
+                )
+            }
+
             AdaptiveCardGrid(minWidth: 340) {
+                gamePresetCard
                 crosshairCard
                 displayCard
                 screenAssistCard
             }
         }
+    }
+
+    /// 游戏子场景入口。概览页仍只有三个主模式，这里提供 6 个预置场景。
+    private var gamePresetCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
+                CardHeader(title: "游戏子模式", systemImage: "square.grid.3x3")
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3),
+                          spacing: AppSpacing.xs) {
+                    ForEach(presetChoices) { choice in
+                        ModeChoiceButton(choice: choice,
+                                         selected: choice.value == selectedPreset,
+                                         isEnabled: state.monitorControlAllowed,
+                                         stacked: true) {
+                            guard let preset = GamePreset(rawValue: choice.value) else { return }
+                            state.setGamePreset(preset)
+                        }
+                    }
+                }
+                .opacity(state.monitorControlAllowed ? 1 : 0.55)
+            }
+        }
+    }
+
+    private var presetChoices: [ModeChoice] {
+        ControlOptionCatalog.Picture.gamePresets.compactMap { option in
+            guard let preset = GamePreset(rawValue: option.value) else { return nil }
+            let icon: String
+            switch preset {
+            case .individual: icon = "person.crop.circle"
+            case .fps: icon = "scope"
+            case .rpg: icon = "figure.walk"
+            case .rts: icon = "shield.lefthalf.filled"
+            case .moba: icon = "bolt.fill"
+            case .spt: icon = "target"
+            }
+            return ModeChoice(label: option.label, systemImage: icon, value: option.value)
+        }
+    }
+
+    private var selectedPreset: Int {
+        guard state.snapshot.isGameMode, let preset = state.snapshot.gamePreset else { return -1 }
+        return preset.rawValue
     }
 
     private var crosshairCard: some View {
@@ -88,6 +143,14 @@ struct GamingView: View {
                         && state.uiIntValue("freesync") != nil
                 )
                 .help("切换后可能短暂黑屏并重新协商链路")
+
+                CardDivider()
+                ControlToggle(
+                    title: "同步开关 320Hz 与 FreeSync",
+                    systemImage: "link",
+                    isOn: $state.synchronizeVRRSwitches
+                )
+                .help("仅保存绑定设置；下次拨动任一竞技开关时，同步开启或关闭两者")
             }
         }
     }

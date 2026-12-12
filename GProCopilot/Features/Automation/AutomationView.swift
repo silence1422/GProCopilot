@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 展示画质预设与定时任务。
+/// 画质预设与定时任务以等宽双栏展示。
 struct AutomationView: View {
     @EnvironmentObject private var state: AppState
     @State private var presetEditor: ProfileNameRequest?
@@ -10,8 +10,11 @@ struct AutomationView: View {
         PageScrollView {
             PageHeader(title: "自动化", subtitle: "画质预设与定时调度")
 
-            presetsCard
-            tasksCard
+            OverviewPair {
+                presetsCard
+            } right: {
+                tasksCard
+            }
         }
         .onAppear { state.checkAutomaticTasks() }
     }
