@@ -243,21 +243,15 @@ public class AgentService extends Service {
         } catch (Exception ignored) {
         }
         try {
-            return new JSONObject()
+            JSONObject caps = new JSONObject();
+            for (String flag : AgentFeatureFlags.FLAGS) {
+                caps.put(flag, 1);
+            }
+            return caps
                     .put("versionCode", versionCode)
                     .put("sdk", Build.VERSION.SDK_INT)
                     .put("versionName", versionName)
                     .put("model", Build.MODEL)
-                    .put("backlightRamp", 1)
-                    .put("jniExec", 1)
-                    .put("jniWrite", 1)
-                    .put("pqRefresh", 1)
-                    .put("sourceSwitch", 1)
-                    .put("stateEvents", 1)
-                    .put("colorfulLed", 1)
-                    .put("soundEffect", 1)
-                    .put("usbCControl", 1)
-                    .put("systemSettings", 1)
                     .toString();
         } catch (Exception e) {
             return "{\"versionCode\":0}";
@@ -675,6 +669,15 @@ public class AgentService extends Service {
                         .put("via", result.via)
                         .put("transact", result.transact)
                         .put("note", result.note);
+            }
+            case "video.info": {
+                TvServiceJni.Result result = tvServiceJni.videoInfo();
+                VideoSignalSpec.Signal signal = VideoSignalSpec.parse(
+                        result.transact, result.raw, result.note);
+                return new JSONObject()
+                        .put("hdrType", signal.hdrType)
+                        .put("isHDR", signal.isHDR)
+                        .put("via", result.via);
             }
             case "jni.batchGet": {
                 JSONArray array = req.getJSONArray("keys");

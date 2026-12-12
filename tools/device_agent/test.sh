@@ -26,8 +26,12 @@ javac --release 11 -d "$OUT" \
     "$AGENT/JniWriteWhitelist.java" \
     "$AGENT/SoundEffectSpec.java" \
     "$AGENT/UsbCSpec.java" \
+    "$AGENT/VideoSignalSpec.java" \
+    "$AGENT/AgentFeatureFlags.java" \
     "$TEST/SoundEffectSpecTest.java" \
     "$TEST/UsbCSpecTest.java" \
+    "$TEST/VideoSignalSpecTest.java" \
+    "$TEST/AgentFeatureFlagsTest.java" \
     "$AGENT/mtk/MtkDaemonArgs.java" \
     "$AGENT/mtk/HostApkWatch.java" \
     "$AGENT/mtk/ColorfulLedSpec.java" \
@@ -57,6 +61,8 @@ java -cp "$OUT" com.silencelee.agent.BacklightRampGateTest
 java -cp "$OUT" com.silencelee.agent.JniWriteWhitelistTest
 java -cp "$OUT" com.silencelee.agent.SoundEffectSpecTest
 java -cp "$OUT" com.silencelee.agent.UsbCSpecTest
+java -cp "$OUT" com.silencelee.agent.VideoSignalSpecTest
+java -cp "$OUT" com.silencelee.agent.AgentFeatureFlagsTest
 java -cp "$OUT" com.silencelee.agent.mtk.MtkDaemonArgsTest
 java -cp "$OUT" com.silencelee.agent.mtk.HostApkWatchTest
 java -cp "$OUT" com.silencelee.agent.mtk.ProcNetTcpTest

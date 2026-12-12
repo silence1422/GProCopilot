@@ -98,6 +98,10 @@ final class TvServiceJni {
         return new Result(result.via, result.transact, result.output, result.note);
     }
 
+    Result videoInfo() {
+        return call(request("videoInfo"));
+    }
+
     Result batchGet(List<String> keys, String mode) {
         if (keys.isEmpty() || keys.size() > MAX_BATCH_KEYS) {
             throw new IllegalArgumentException("invalid jni batch size");

@@ -28,6 +28,10 @@ public final class MtkNativeBridge {
     private Method setWbGainOffsetEx;
     private Method providerGetService;
     private Method providerSetHdrAttr;
+    private Method getVideoInfoValue;
+    private Object avModeInstance;
+    private int hdrEotfTypeKey;
+    private int hdrTypeSDR;
 
     /** 首次调用时加载厂商类；之后复用，避免每次请求都做一次 PathClassLoader。 */
     public void ensureLoaded() throws Exception {
@@ -123,5 +127,26 @@ public final class MtkNativeBridge {
             // setHdrAttr 失败不影响主返回值。
         }
         return configRet;
+    }
+
+    /**
+     * 读取输入信号的 HDR 类型（只读）。返回值 {hdrType, isHDR}：
+     * hdrType 为 MTVDO 的 VIDEOINFO_HDR_TYPE_* 枚举；isHDR 仅当它不是 SDR 时为 1。
+     *
+     * 这是判断「当前信号域」的唯一可靠读数：g_video__picture_mode / vid_hdr /
+     * tone_mapping 都是画面设置或能力标志，主机切换 HDR 后不会同步变化。
+     */
+    public int[] videoSignal() throws Exception {
+        ensureLoaded();
+        if (getVideoInfoValue == null) {
+            Class<?> base = loader.loadClass("com.mediatek.twoworlds.tv.MtkTvAVModeBase");
+            Class<?> avMode = loader.loadClass("com.mediatek.twoworlds.tv.MtkTvAVMode");
+            avModeInstance = avMode.getMethod("getInstance").invoke(null);
+            getVideoInfoValue = base.getMethod("getVideoInfoValue", int.class);
+            hdrEotfTypeKey = base.getField("VIDEOINFO_TYPE_HDR_EOTF_TYPE").getInt(null);
+            hdrTypeSDR = base.getField("VIDEOINFO_HDR_TYPE_SDR").getInt(null);
+        }
+        int hdrType = (Integer) getVideoInfoValue.invoke(avModeInstance, hdrEotfTypeKey);
+        return new int[] {hdrType, hdrType != hdrTypeSDR ? 1 : 0};
     }
 }

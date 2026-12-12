@@ -37,6 +37,7 @@ public final class JniWriteWhitelist {
             "g_video__vid_gamma_mode",
             "g_video__vid_black_stretch",
             "g_video__picture_mode",
+            "g_video__preset_picture_mode",
             "g_fusion_picture__hdmi_rgb_range"));
 
     /** 写入 key：只包含 App 画面/预设实际会改的项。 */
@@ -58,6 +59,7 @@ public final class JniWriteWhitelist {
             "g_video__vid_gamma_mode",
             "g_video__vid_black_stretch",
             "g_video__picture_mode",
+            "g_video__preset_picture_mode",
             "g_fusion_picture__hdmi_rgb_range"));
 
     private static final Set<Integer> HDR_TONE_MAPPING_VALUES =
@@ -123,6 +125,9 @@ public final class JniWriteWhitelist {
             case "g_video__picture_mode":
                 requireValue(value, 0, 100, key);
                 break;
+            case "g_video__preset_picture_mode":
+                requireOneOf(value, key, 10, 16, 25, 26, 27, 28, 29, 64, 65, 66, 67, 68);
+                break;
             case "g_video__vid_black_stretch":
                 requireValue(value, 0, 3, key);
                 break;
@@ -136,10 +141,10 @@ public final class JniWriteWhitelist {
                 requireOneOf(value, key, 2, 3);
                 break;
             case "g_fusion_picture__hdmi_edid_version":
-                requireOneOf(value, key, 1, 6);
+                requireOneOf(value, key, 1, 3, 5, 6);
                 break;
             case "g_video__freesync_switch":
-                requireOneOf(value, key, 0, 3);
+                requireOneOf(value, key, 0, 1, 2, 3);
                 break;
             default:
                 throw new IllegalArgumentException("jni key not writable");
