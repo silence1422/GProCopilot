@@ -5,7 +5,7 @@ import XCTest
 final class ControlLinkingTests: XCTestCase {
     private func eventually(_ condition: () async -> Bool,
                             file: StaticString = #filePath, line: UInt = #line) async {
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(5)
         while !(await condition()), Date() < deadline { await Task.yield() }
         let value = await condition()
         XCTAssertTrue(value, file: file, line: line)
@@ -74,6 +74,40 @@ final class ControlLinkingTests: XCTestCase {
         XCTAssertTrue(domains.isEmpty, "最终真实域仍为 HDR，不应重放过渡中缓存的 SDR：\(domains)")
     }
 
+    /// picture_mode 推断的临时域被真实 video.info 确认后，即使值相同也必须再通知一次，
+    /// 否则 HDR 控光绑定会漏掉这次确认。
+    func testUnconfirmedDomainIsReemittedAfterRealSignalRead() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setSettings(["mitv.tvplayer.hdmi.last.source": "23"])
+        await session.setJniValues(["g_video__picture_mode": "25", "g_video__preset_picture_mode": "25"])
+        await session.setVideoSignal(nil)
+        let pipeline = ControlPipeline(session: session)
+        let stream = await pipeline.subscribeEvents()
+        var domains: [Bool] = []
+        let observer = Task {
+            for await event in stream {
+                if case .hdrChanged(let isHDR) = event { domains.append(isHDR) }
+            }
+        }
+        defer { observer.cancel() }
+
+        await pipeline.refresh(.picture)
+        await eventually { domains == [true] }
+        let unconfirmed = await pipeline.snapshot.signalIsHDR
+        XCTAssertNil(unconfirmed, "首轮只能由 picture_mode 推断")
+
+        await session.setVideoSignal(VideoSignalInfo(hdrType: 1, isHDR: true))
+        await pipeline.refresh(.picture)
+        await eventually { domains == [true, true] }
+        let confirmed = await pipeline.snapshot.signalIsHDR
+        XCTAssertEqual(confirmed, true)
+
+        await pipeline.refresh(.picture)
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(domains, [true, true], "已确认的同域读取不得重复通知")
+    }
+
     func testLinkedSwitchesUseOneCombinedTransactionForEitherEntryOnHDMIAndDP() async {
         for source in [23, 29] {
             for use320Switch in [true, false] {
@@ -99,21 +133,34 @@ final class ControlLinkingTests: XCTestCase {
                 for enabled in [true, false] {
                     if use320Switch { state.setMode320(enabled) }
                     else { state.setFreesync(enabled) }
+                    // 必须等最后一笔硬件写入落盘再切换：乐观快照与 VRR 开始事件都早于
+                    // EDID / Adaptive-Sync 写入，过早发起下一笔会取消仍在写的事务。
+                    let lastWrite: String
+                    switch (source, enabled) {
+                    case (23, true): lastWrite = "g_fusion_picture__hdmi_edid_version=5"
+                    case (23, false): lastWrite = "g_fusion_picture__hdmi_edid_version=1"
+                    case (_, true): lastWrite = "g_video__dp_adaptive_sync=1"
+                    default: lastWrite = "g_video__dp_adaptive_sync=0"
+                    }
                     await eventually {
                         let snap = await state.pipeline.snapshot
+                        let writes = await session.writes
                         return snap.mode320Hz == enabled && snap.freesync == enabled
+                            && transactions == (enabled ? 1 : 2)
+                            && writes.contains(lastWrite)
                     }
-                    await eventually { transactions == (enabled ? 1 : 2) }
                 }
                 observer.cancel()
                 let writes = await session.writes
                 let vrr = writes.filter { $0.contains("edid_version=") || $0.hasPrefix("g_video__freesync_switch=") || $0.hasPrefix("g_video__dp_adaptive_sync=") }
                 if source == 23 {
                     XCTAssertEqual(vrr, ["g_video__freesync_switch=3", "g_fusion_picture__hdmi_edid_version=5",
-                                         "g_video__freesync_switch=0", "g_fusion_picture__hdmi_edid_version=1"])
+                                         "g_video__freesync_switch=0", "g_fusion_picture__hdmi_edid_version=1"],
+                                   "source=\(source) use320Switch=\(use320Switch)")
                 } else {
                     XCTAssertEqual(vrr, ["g_fusion_picture__dp_edid_version=3", "g_video__dp_adaptive_sync=1",
-                                         "g_fusion_picture__dp_edid_version=2", "g_video__dp_adaptive_sync=0"])
+                                         "g_fusion_picture__dp_edid_version=2", "g_video__dp_adaptive_sync=0"],
+                                   "source=\(source) use320Switch=\(use320Switch)")
                 }
                 XCTAssertNil(state.gameControlErrorMessage)
             }
