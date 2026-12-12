@@ -156,13 +156,14 @@ enum ControlOptionCatalog {
     // MARK: - 游戏辅助
 
     enum Game {
+        /// 显示器 OSD 的五款准星样式；名称与 `CrosshairStyleIcon` 的矢量图形一一对应。
         static let crosshair: [LabeledOption<Int>] = [
             .init(label: "关", value: 0),
-            .init(label: "1", value: 1),
-            .init(label: "2", value: 2),
-            .init(label: "3", value: 3),
-            .init(label: "4", value: 4),
-            .init(label: "5", value: 5),
+            .init(label: "准星一", value: 1),
+            .init(label: "准星二", value: 2),
+            .init(label: "准星三", value: 3),
+            .init(label: "准星四", value: 4),
+            .init(label: "准星五", value: 5),
         ]
 
         static let dynamicCrosshair: [LabeledOption<Int>] = [

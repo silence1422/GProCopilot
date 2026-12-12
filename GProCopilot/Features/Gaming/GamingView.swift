@@ -86,7 +86,7 @@ struct GamingView: View {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 CardHeader(title: "准星", systemImage: "scope")
 
-                ControlPicker(
+                CrosshairPicker(
                     title: "准星样式",
                     systemImage: "plus.viewfinder",
                     options: ControlOptionCatalog.Game.crosshair,
