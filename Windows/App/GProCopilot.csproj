@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>GProCopilot.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>GProCopilot</AssemblyName>
+    <Product>GPro Copilot for Windows</Product>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/GProCopilot.Core.csproj" />
+    <Resource Include="GProCopilot.ico" />
+    <ToolFile Include="adb.exe;AdbWinApi.dll;AdbWinUsbApi.dll;NOTICE.txt;source.properties;GProCopilotAgent.apk" />
+    <Content Include="@(ToolFile->'../../.build/win/Tools/%(Identity)')" Link="Tools/%(Filename)%(Extension)"
+             Condition="Exists('../../.build/win/Tools/adb.exe')"
+             CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="../../Resources/agent_release.lock" Link="Tools/agent_release.lock"
+             CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="../../LICENSE;../../THIRD_PARTY_NOTICES.md;../README.md" Link="%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+  </ItemGroup>
+</Project>

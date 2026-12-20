@@ -4,6 +4,10 @@ The MIT license at the repository root applies to this project's original code, 
 
 ## Android Debug Bridge (adb) / Android SDK Platform-Tools
 
+The Windows build includes the Windows Platform-Tools components `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbApi.dll`, with the accompanying `Tools/NOTICE.txt` and `Tools/source.properties`. The signed GProCopilotAgent v2.0 APK and GProCopilot share the same MIT license and copyright notice in `LICENSE`.
+
+The self-contained Windows build includes .NET and Windows Desktop runtime components. Their license and third-party notices are included under `Licenses/`.
+
 The macOS application bundles the `adb` executable copied from an installed Android SDK Platform-Tools package. Its accompanying `NOTICE.txt` is copied without modification to:
 
 ```text
