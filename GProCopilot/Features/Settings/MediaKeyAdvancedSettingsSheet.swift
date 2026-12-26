@@ -46,7 +46,7 @@ struct MediaKeyAdvancedSettingsSheet: View {
                 VStack(alignment: .leading, spacing: AppSpacing.md) {
                     modeCard
                     brightnessCard
-                    volumeCard
+                    if state.localCable == nil { volumeCard }
                 }
                 .padding(.horizontal, AppSpacing.xl)
                 .padding(.bottom, AppSpacing.xl)
@@ -183,7 +183,7 @@ struct MediaKeyAdvancedSettingsSheet: View {
     }
 
     private var brightnessTargetRow: some View {
-        let isEnabled = !state.brightness.isActive
+        let isEnabled = state.localCable != nil || !state.brightness.isActive
         return SettingsRow(
             title: "作用屏幕",
             icon: { BrightnessTargetIcon(mode: state.mediaBrightnessTargetMode) }

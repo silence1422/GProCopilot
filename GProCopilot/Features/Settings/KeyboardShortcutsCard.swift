@@ -7,29 +7,57 @@ struct KeyboardShortcutsCard: View {
     @State private var error: String?
 
     var body: some View {
-        GlassCard {
+        SettingsSurface {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 CardHeader(title: "键盘与快捷键", systemImage: "keyboard") {
                     HStack(spacing: AppSpacing.xs) {
-                        Button("+ 快捷键") {
-                            do { try state.addCustomHotkey(); error = nil }
-                            catch { self.error = error.localizedDescription }
+                        if state.localCable == nil {
+                            Button("+ 快捷键") {
+                                do { try state.addCustomHotkey(); error = nil }
+                                catch { self.error = error.localizedDescription }
+                            }
+                            .appButton()
                         }
-                        .appButton()
-
-                        Button("高级") {
-                            isAdvancedSettingsPresented = true
+                        if state.localCable == nil || state.connection.cableValues?.brightness != nil {
+                            Button("高级") { isAdvancedSettingsPresented = true }
+                                .appButton()
                         }
-                        .appButton()
                     }
                     .fixedSize()
                 }
 
-                mediaKeys
-
-                CardDivider()
-
-                customHotkeys
+                if state.localCable != nil {
+                    if let values = state.connection.cableValues, values.brightness != nil || values.contrast != nil {
+                        ControlToggle(title: "有线显示器全局快捷键",
+                                      subtitle: "按住 Control + Option + Command，每次调整约 5%。",
+                                      systemImage: "command", isOn: $state.cableKeysEnabled)
+                        if state.cableKeysEnabled {
+                            if values.brightness != nil {
+                                SettingsRow(title: "亮度", systemImage: "sun.max") { Text("⌃⌥⌘ ↑ / ↓") }
+                            }
+                            if values.contrast != nil {
+                                SettingsRow(title: "对比度", systemImage: "circle.lefthalf.filled") { Text("⌃⌥⌘ ← / →") }
+                            }
+                            if !state.input.unavailableCableKeys.isEmpty {
+                                Text("未能注册的方向键  " + state.input.unavailableCableKeys.joined(separator: "  "))
+                                    .font(AppTypography.cardSubtitle).foregroundStyle(AppColors.warning)
+                            }
+                        }
+                        if values.brightness != nil {
+                            CardDivider()
+                            ControlToggle(title: "使用 Mac 亮度键",
+                                          subtitle: "可在「高级」中选择作用屏幕和调节步长。",
+                                          systemImage: "sun.max", isOn: $state.mediaBrightnessKeysEnabled)
+                        }
+                    } else {
+                        Text("读取到亮度或对比度后，可设置对应的快捷键。")
+                            .font(AppTypography.cardSubtitle).foregroundStyle(.secondary)
+                    }
+                } else {
+                    mediaKeys
+                    CardDivider()
+                    customHotkeys
+                }
             }
             .clipped()
         }

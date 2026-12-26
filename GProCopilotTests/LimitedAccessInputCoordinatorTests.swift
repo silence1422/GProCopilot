@@ -50,6 +50,46 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
     private static let grantedStatus = MediaKeyPermissionStatus(
         axTrusted: true, listenEventAccess: true, postEventAccess: false, canCreateEventTap: true)
 
+    func testWiredBrightnessKeysIgnoreSavedAgentFollowUntilDisconnect() async {
+        for mode in [MediaKeyCaptureMode.limitedAccess, .fullAccess] {
+            let d = defaults()
+            d.set(true, forKey: AppPreferenceKey.mediaBrightness)
+            d.set(true, forKey: AppPreferenceKey.mediaVolume)
+            d.set(false, forKey: AppPreferenceKey.cableKeys)
+            d.set(BrightnessKeyTargetMode.externalOnly.rawValue, forKey: AppPreferenceKey.mediaBrightnessTargetMode)
+            let backend = FakeMediaKeyCaptureBackend()
+            let coord = InputCoordinator(
+                pipeline: ControlPipeline(session: RecordingMonitorSession()), defaults: d,
+                captureDependencies: MediaKeyCaptureDependencies(
+                    permissionStatusProvider: { Self.grantedStatus }, captureMode: mode,
+                    limitedAccessBackend: backend, fullAccessBackend: backend,
+                    audioOutputMatchesProvider: { true }, hasOtherExternalDisplayProvider: { true },
+                    screenLockStateProvider: { false }))
+            coord.canControlProvider = { false }
+            coord.isTargetAttachedProvider = { false }
+            coord.isBrightnessSyncActiveProvider = { true }
+            coord.isBuiltinBrightnessAvailableProvider = { false }
+            coord.cableBrightnessDisplay = { 42 }
+            coord.setCableParameters([.brightness])
+            XCTAssertEqual(backend.appliedPlans.last?.keys, [.brightnessUp, .brightnessDown])
+            XCTAssertTrue(coord.shouldInterceptMediaKey(.brightnessUp))
+            XCTAssertFalse(coord.shouldInterceptMediaKey(.volumeUp))
+
+            var steps: [Int] = []
+            coord.adjustCable = { key, direction, media in
+                if key == .brightness && media { steps.append(direction) }
+            }
+            await coord.handleMediaKeyTrigger(.brightnessUp)
+            await coord.handleMediaKeyTrigger(.volumeDown)
+            XCTAssertEqual(steps, [1])
+            coord.cableBrightnessDisplay = { nil }
+            coord.setCableParameters([])
+            XCTAssertEqual(backend.appliedPlans.last, .empty)
+            XCTAssertTrue(coord.mediaKeyCapture.brightnessSyncActive)
+            XCTAssertTrue(coord.mediaVolumeKeysEnabled)
+        }
+    }
+
     func testLimitedModeAppliesPlanThroughBackendAndDoesNotRequireEventTapPermission() {
         let pipeline = ControlPipeline(session: RecordingMonitorSession())
         let backend = FakeMediaKeyCaptureBackend()

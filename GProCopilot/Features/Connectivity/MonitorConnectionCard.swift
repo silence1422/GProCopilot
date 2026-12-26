@@ -30,7 +30,7 @@ struct MonitorConnectionCard: View {
     }
 
     var body: some View {
-        GlassCard {
+        SettingsSurface {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 CardHeader(title: showsDeviceInformation ? "显示器与连接" : "显示器连接", systemImage: "display") {
                     StatusPill(text: statusText, level: statusLevel)
@@ -44,12 +44,15 @@ struct MonitorConnectionCard: View {
 
                 upgradeStatus
 
-                content
-
-                if showsDeviceInformation {
-                    CardDivider()
-                    deviceInformation
-                    uninstallStatus
+                if let monitor = state.localCable {
+                    cableInformation(monitor)
+                } else {
+                    content
+                    if showsDeviceInformation {
+                        CardDivider()
+                        deviceInformation
+                        uninstallStatus
+                    }
                 }
             }
         }
@@ -220,6 +223,58 @@ struct MonitorConnectionCard: View {
         }
     }
 
+    private var cableSummary: String {
+        let hdr = state.connection.cableHDR.isSupported
+        guard let values = state.connection.cableValues, values.hasReadings else {
+            return hdr ? "可切换系统 HDR。尚未获取 DDC/CI 读数，请检查显示器设置后刷新。"
+                       : "尚未获取可用的 DDC/CI 读数，请检查显示器设置后刷新。"
+        }
+        var items = values.quick.map(\.title)
+        if values.colorChoices.count > 1 { items.append("色温") }
+        if !values.gains.isEmpty { items.append("RGB 增益") }
+        if values.inputChoices.count > 1 { items.append("输入源") }
+        if hdr { items.append("系统 HDR") }
+        var text = items.isEmpty ? "当前仅可查看显示器状态。" : "可调节" + items.joined(separator: "、") + "。"
+        if values.pictureMode != nil { text += "画面模式仅供查看。" }
+        return text + "若多台同型号显示器无法区分，应用会暂停控制这些设备。"
+    }
+
+    private func cableInformation(_ monitor: CableMonitor) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SettingsRow(title: "显示器", systemImage: "display") { value(monitor.name) }
+            SettingsRow(title: "EDID 标识", systemImage: "number") { value(monitor.identifier) }
+            SettingsRow(title: "当前信号", systemImage: "waveform.path.ecg") {
+                value(monitor.mode.isEmpty ? "—" : monitor.mode)
+            }
+            SettingsRow(title: "输入源", systemImage: "cable.connector") {
+                value(state.connection.cableValues?.source ?? "—")
+            }
+            CardDivider()
+            DisclosureGroup("有线控制范围") {
+                Text(cableSummary)
+                    .font(AppTypography.cardSubtitle)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+            }
+            DisclosureGroup("配对其他无线显示器") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("仅用于支持无线 ADB 的兼容机型。当前有线显示器无需配对。")
+                        .font(AppTypography.cardSubtitle).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if state.isDiscoveringMonitor || !state.monitorCandidates.isEmpty {
+                        content
+                    } else {
+                        Button("搜索局域网显示器") { state.discoverMonitors() }.appButton()
+                    }
+                }
+                .padding(.top, 6)
+            }
+        }
+        .font(AppTypography.controlLabel)
+        .onAppear { state.connection.readCableValues() }
+    }
+
     // MARK: - 设置页设备信息
 
     private var deviceInformation: some View {
@@ -298,12 +353,12 @@ struct MonitorConnectionCard: View {
         if state.isMonitorSetupInProgress { return "配置中" }
         if state.isDiscoveringMonitor { return "搜索中" }
         if state.isConnected { return "已连接" }
-        return "未连接"
+        return state.localCable == nil ? "未连接" : "有线 · DDC/CI"
     }
 
     private var statusLevel: AppStatusLevel {
         if state.isMonitorSetupInProgress || state.isDiscoveringMonitor { return .warning }
-        return state.isConnected ? .success : .neutral
+        return state.isConnected || state.localCable != nil ? .success : .neutral
     }
 
     private var isAgentUpgradeInProgress: Bool {

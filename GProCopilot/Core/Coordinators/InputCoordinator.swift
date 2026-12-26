@@ -95,6 +95,33 @@ final class InputCoordinator: ObservableObject {
         set { mediaKeyCapture.hasOtherExternalDisplayProvider = newValue }
     }
 
+    var cableBrightnessDisplay: (@MainActor () -> CGDirectDisplayID?)? {
+        get { mediaKeyCapture.cableBrightnessDisplay }
+        set { mediaKeyCapture.cableBrightnessDisplay = newValue }
+    }
+    var adjustCable: ((CableParameter, Int, Bool) -> Void)?
+    @Published private(set) var unavailableCableKeys: [String] = []
+    @Published var cableKeysEnabled: Bool {
+        didSet {
+            defaults.set(cableKeysEnabled, forKey: AppPreferenceKey.cableKeys)
+            syncShortcuts()
+        }
+    }
+    private var activeCableParameters = Set<CableParameter>()
+
+    func setCableParameters(_ keys: Set<CableParameter>) {
+        guard activeCableParameters != keys else { return }
+        let brightnessChanged = activeCableParameters.contains(.brightness) != keys.contains(.brightness)
+        activeCableParameters = keys
+        syncShortcuts()
+        if brightnessChanged && mediaBrightnessKeysEnabled { applyMediaKeyTap() }
+    }
+
+    private func syncShortcuts() {
+        let keys = CableKey.all.filter { cableKeysEnabled && activeCableParameters.contains($0.parameter) }
+        unavailableCableKeys = shortcutRegistrar.sync(customHotkeys, cable: keys)
+    }
+
     private let pipeline: ControlPipeline
     private let defaults: UserDefaults
     private let shortcutRegistrar: GlobalShortcutRegistrar
@@ -119,6 +146,7 @@ final class InputCoordinator: ObservableObject {
             dependencies: captureDependencies)
         self.customHotkeys = Self.loadJSON(
             [ShortcutBinding].self, key: AppPreferenceKey.shortcuts, from: defaults) ?? []
+        self.cableKeysEnabled = defaults.object(forKey: AppPreferenceKey.cableKeys) as? Bool ?? true
         self.mediaBrightnessKeysEnabled = defaults.bool(forKey: AppPreferenceKey.mediaBrightness)
         self.mediaVolumeKeysEnabled = defaults.bool(forKey: AppPreferenceKey.mediaVolume)
         self.mediaBrightnessStep = Self.normalizedStep(
@@ -233,11 +261,11 @@ final class InputCoordinator: ObservableObject {
 
     private func persistHotkeys() {
         if let data = try? JSONEncoder().encode(customHotkeys) { defaults.set(data, forKey: AppPreferenceKey.shortcuts) }
-        shortcutRegistrar.sync(customHotkeys)
+        syncShortcuts()
     }
 
     func applyHotkeys() {
-        shortcutRegistrar.sync(customHotkeys)
+        syncShortcuts()
         mediaKeyCapture.applyMediaKeyTap()
     }
 
@@ -285,8 +313,13 @@ final class InputCoordinator: ObservableObject {
     private func wireInputHandlers() {
         shortcutRegistrar.onTrigger = { [weak self] bindingID in
             Task { @MainActor [weak self] in
-                guard let self,
-                      let binding = self.customHotkeys.first(where: { $0.id == bindingID }) else { return }
+                guard let self else { return }
+                if let key = CableKey.all.first(where: { $0.id == bindingID }) {
+                    guard self.cableKeysEnabled, self.activeCableParameters.contains(key.parameter) else { return }
+                    self.adjustCable?(key.parameter, key.direction, false)
+                    return
+                }
+                guard let binding = self.customHotkeys.first(where: { $0.id == bindingID }) else { return }
                 await self.triggerCustomHotkey(binding.action)
             }
         }
@@ -325,6 +358,11 @@ final class InputCoordinator: ObservableObject {
     // MARK: - 媒体键与快捷键触发分发
 
     func handleMediaKeyTrigger(_ kind: MediaKeyKind) async {
+        if cableBrightnessDisplay?() != nil {
+            guard kind.isBrightness else { return }
+            handleBrightnessMediaKey(direction: kind == .brightnessUp ? 1 : -1, snapshot: .empty)
+            return
+        }
         guard canControlProvider?() ?? false else {
             onLog?(.warn, "显示器未连接或未接入本机，忽略媒体键")
             return
@@ -358,14 +396,18 @@ final class InputCoordinator: ObservableObject {
 
     private func handleBrightnessMediaKey(direction: Int, snapshot: MonitorSnapshot) {
         let target = BrightnessKeyRouting.target(
-            syncEnabled: isBrightnessSyncActiveProvider?() ?? false,
+            syncEnabled: mediaKeyCapture.brightnessSyncActive,
             focusAllowed: mediaBrightnessKeysEnabled,
             targetMode: mediaBrightnessTargetMode,
             currentScreen: mediaKeyCapture.currentBrightnessScreen(),
             builtinAvailable: isBuiltinBrightnessAvailableProvider?() ?? false)
         switch target {
         case .externalTarget:
-            adjustBacklightByMediaKey(direction: direction, current: snapshot.backlight ?? 50)
+            if cableBrightnessDisplay?() != nil {
+                adjustCable?(.brightness, direction, true)
+            } else {
+                adjustBacklightByMediaKey(direction: direction, current: snapshot.backlight ?? 50)
+            }
         case .builtin:
             adjustBuiltinBrightnessByMediaKey(direction: direction)
         case .otherExternal, .none:

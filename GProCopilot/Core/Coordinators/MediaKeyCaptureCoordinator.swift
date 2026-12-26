@@ -106,6 +106,13 @@ final class MediaKeyCaptureCoordinator: ObservableObject {
                                    brightnessTargetMode: .followMouse)
     }
 
+    /// 有线模式只接管亮度键，保留原有 Agent 的音量与亮度跟随偏好。
+    var cableBrightnessDisplay: (@MainActor () -> CGDirectDisplayID?)?
+    private var hasCableBrightness: Bool { cableBrightnessDisplay?() != nil }
+    var brightnessSyncActive: Bool {
+        !hasCableBrightness && isBrightnessSyncActiveProvider?() == true
+    }
+
     var canControlProvider: (@MainActor () -> Bool)?
     var isTargetAttachedProvider: (@MainActor () -> Bool)?
     var isBrightnessSyncActiveProvider: (@MainActor () -> Bool)?
@@ -129,7 +136,9 @@ final class MediaKeyCaptureCoordinator: ObservableObject {
     private var didShutdown = false
 
     private var preferences: MediaKeyCapturePreferences {
-        preferencesProvider()
+        var current = preferencesProvider()
+        if hasCableBrightness { current.volumeKeysEnabled = false }
+        return current
     }
 
     var isCaptureSuspended: Bool { isScreenLocked || isSystemSleeping }
@@ -278,8 +287,8 @@ final class MediaKeyCaptureCoordinator: ObservableObject {
     }
 
     private func applyFullAccessTap() {
-        let canIntercept = (canControlProvider?() ?? false)
-            && (isTargetAttachedProvider?() ?? false)
+        let canIntercept = hasCableBrightness || (canControlProvider?() == true
+            && isTargetAttachedProvider?() == true)
         var enabledKeys: Set<MediaKeyKind> = []
         if canIntercept {
             let prefs = preferences
@@ -377,9 +386,7 @@ final class MediaKeyCaptureCoordinator: ObservableObject {
         let builtinAvailable = brightnessEnabled
             ? (isBuiltinBrightnessAvailableProvider?() ?? false)
             : false
-        let syncActive = brightnessEnabled
-            ? (isBrightnessSyncActiveProvider?() ?? false)
-            : false
+        let syncActive = brightnessEnabled && brightnessSyncActive
         let audioMatches: Bool
         if prefs.volumeKeysEnabled {
             audioMatches = currentAudioOutputMatchesTargetMonitor()
@@ -388,8 +395,8 @@ final class MediaKeyCaptureCoordinator: ObservableObject {
         }
         let hasOtherExternal = hasOtherExternalDisplayProvider?() ?? currentHasOtherExternalDisplay()
         return MediaKeyCapturePlan.resolve(MediaKeyCaptureState(
-            canControl: canControlProvider?() ?? false,
-            targetAttached: isTargetAttachedProvider?() ?? false,
+            canControl: hasCableBrightness || canControlProvider?() == true,
+            targetAttached: hasCableBrightness || isTargetAttachedProvider?() == true,
             brightnessKeysEnabled: brightnessEnabled,
             volumeKeysEnabled: prefs.volumeKeysEnabled,
             brightnessSyncActive: syncActive,
@@ -404,17 +411,17 @@ final class MediaKeyCaptureCoordinator: ObservableObject {
         let isBrightness = kind.isBrightness
         return MediaKeyInterception.shouldHandle(
             kind: kind,
-            canControl: canControlProvider?() ?? false,
-            targetAttached: isTargetAttachedProvider?() ?? true,
+            canControl: hasCableBrightness || canControlProvider?() == true,
+            targetAttached: hasCableBrightness || isTargetAttachedProvider?() != false,
             brightnessKeysEnabled: prefs.brightnessKeysEnabled,
             volumeKeysEnabled: prefs.volumeKeysEnabled,
-            brightnessSyncActive: isBrightnessSyncActiveProvider?() ?? false,
+            brightnessSyncActive: brightnessSyncActive,
             targetMode: prefs.brightnessTargetMode,
             currentScreen: isBrightness ? currentBrightnessScreen() : .externalTarget,
             builtinAvailable: isBrightness
                 ? (isBuiltinBrightnessAvailableProvider?() ?? false)
                 : false,
-            audioOutputMatches: currentAudioOutputMatchesTargetMonitor())
+            audioOutputMatches: prefs.volumeKeysEnabled && currentAudioOutputMatchesTargetMonitor())
     }
 
     func currentAudioOutputMatchesTargetMonitor() -> Bool {
@@ -424,7 +431,7 @@ final class MediaKeyCaptureCoordinator: ObservableObject {
     /// 当前是否存在除目标外接屏之外的其它外接屏。
     private func currentHasOtherExternalDisplay() -> Bool {
         MediaKeyScreenRouting.hasOtherExternalDisplay(
-            keywords: autoMatchKeywordsProvider?() ?? [])
+            keywords: autoMatchKeywordsProvider?() ?? [], selectedDisplayID: cableBrightnessDisplay?())
     }
 
     /// 当前默认音频输出是不是显示器（含 eqMac 之类带后缀的转发设备）。
@@ -435,7 +442,7 @@ final class MediaKeyCaptureCoordinator: ObservableObject {
     /// 鼠标所在屏幕相对目标显示器的分类，严格区分内建屏、目标外接屏与其他外接屏。
     func currentBrightnessScreen() -> BrightnessTargetScreen {
         MediaKeyScreenRouting.currentBrightnessScreen(
-            keywords: autoMatchKeywordsProvider?() ?? [])
+            keywords: autoMatchKeywordsProvider?() ?? [], selectedDisplayID: cableBrightnessDisplay?())
     }
 
     /// 监听 CoreAudio 默认输出设备变化并重算捕获计划。
@@ -533,7 +540,7 @@ final class MediaKeyCaptureCoordinator: ObservableObject {
 
 /// 媒体键相关的屏幕分类与匹配辅助，由捕获层与亮度键路由共享。
 enum MediaKeyScreenRouting {
-    static func currentBrightnessScreen(keywords: [String]) -> BrightnessTargetScreen {
+    static func currentBrightnessScreen(keywords: [String], selectedDisplayID: CGDirectDisplayID? = nil) -> BrightnessTargetScreen {
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) else {
             return .otherExternal
@@ -541,7 +548,7 @@ enum MediaKeyScreenRouting {
         let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
             .map { CGDirectDisplayID($0.uint32Value) } ?? 0
         let isBuiltin = screenID != 0 && CGDisplayIsBuiltin(screenID) != 0
-        let targetID = DisplayHDRProbe.targetExternalDisplayID(keywords: keywords)
+        let targetID = selectedDisplayID ?? DisplayHDRProbe.targetExternalDisplayID(keywords: keywords)
         return brightnessTargetScreen(
             screenDisplayID: screenID,
             isBuiltin: isBuiltin,
@@ -579,8 +586,8 @@ enum MediaKeyScreenRouting {
         return MonitorAutoMatch.matches(screenName, keywords: keywords)
     }
 
-    static func hasOtherExternalDisplay(keywords: [String]) -> Bool {
-        let targetID = DisplayHDRProbe.targetExternalDisplayID(keywords: keywords)
+    static func hasOtherExternalDisplay(keywords: [String], selectedDisplayID: CGDirectDisplayID? = nil) -> Bool {
+        let targetID = selectedDisplayID ?? DisplayHDRProbe.targetExternalDisplayID(keywords: keywords)
         let externalIDs: [CGDirectDisplayID] = NSScreen.screens.compactMap { screen in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
                 return nil
