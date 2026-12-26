@@ -13,6 +13,10 @@
 
 > 个人开源项目，与 Redmi 官方无关。仅限在个人设备与可信局域网内使用。
 
+## Windows 移植版
+
+此分支保留 macOS 客户端，另提供 [Windows 10 / 11 x64 客户端及构建说明](Windows/README.md)。Windows 版本使用 .NET 8 和 WPF，复用已签名的 Android Agent。下文的 DMG 安装步骤仅适用于 macOS。
+
 ## 主要功能
 
 - **概览与菜单栏快控**：随手调节背光、音量、静音与信号源，提供菜单栏面板与顶部胶囊提示。
