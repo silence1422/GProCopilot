@@ -210,7 +210,7 @@ struct AppMenuBarPanel: View {
                 title: "显示器音量",
                 systemImage: state.monitorMuted == true ? "speaker.slash.fill" : "speaker.wave.2.fill",
                 range: 0...100,
-                value: state.monitorVolume,
+                value: state.effectiveMonitorVolume,
                 isEnabled: state.monitorControlAllowed,
                 onIconTap: { state.setMonitorMuted(!(state.monitorMuted ?? false)) },
                 iconAccessibilityLabel: state.monitorMuted == true ? "取消静音" : "静音",

@@ -436,15 +436,18 @@ struct AgentStateEvent: Equatable {
     let volume: Int?
     let muted: Bool?
     let backlight: Int?
+    let lastNonZeroVolume: Int?
 
     init(seq: Int64, ts: Int64, source: String,
-         volume: Int?, muted: Bool?, backlight: Int?) {
+         volume: Int?, muted: Bool?, backlight: Int?,
+         lastNonZeroVolume: Int? = nil) {
         self.seq = seq
         self.ts = ts
         self.source = source
         self.volume = volume
         self.muted = muted
         self.backlight = backlight
+        self.lastNonZeroVolume = lastNonZeroVolume
     }
 
     init?(json: [String: Any]) {
@@ -454,9 +457,15 @@ struct AgentStateEvent: Equatable {
             return nil
         }
         let values = json["values"] as? [String: Any] ?? [:]
+        let lastNonZeroVolume: Int? = {
+            guard let number = values["lastNonZeroVolume"] as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            return VolumeMemory.normalizedReported(number.intValue)
+        }()
         self.init(seq: seq, ts: ts, source: source,
                   volume: (values["volume"] as? NSNumber)?.intValue,
                   muted: values["muted"] as? Bool,
-                  backlight: (values["backlight"] as? NSNumber)?.intValue)
+                  backlight: (values["backlight"] as? NSNumber)?.intValue,
+                  lastNonZeroVolume: lastNonZeroVolume)
     }
 }

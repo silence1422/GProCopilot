@@ -107,7 +107,7 @@ struct BrightnessVolumeCard: View {
                 title: "音量",
                 systemImage: "speaker.wave.2.fill",
                 range: 0...100,
-                value: state.monitorVolume,
+                value: state.effectiveMonitorVolume,
                 unit: "",
                 isEnabled: state.monitorControlAllowed,
                 unknownText: deviceUnknownText,

@@ -337,12 +337,23 @@ final class InputCoordinator: ObservableObject {
         case .brightnessDown:
             handleBrightnessMediaKey(direction: -1, snapshot: snap)
         case .volumeUp:
-            adjustVolumeByMediaKey(direction: 1, current: snap.volume ?? 50)
+            adjustVolumeByMediaKey(direction: 1, current: mediaKeyVolumeBase(from: snap))
         case .volumeDown:
-            adjustVolumeByMediaKey(direction: -1, current: snap.volume ?? 50)
+            adjustVolumeByMediaKey(direction: -1, current: mediaKeyVolumeBase(from: snap))
         case .mute:
             toggleMuteByMediaKey(currentMuted: snap.muted ?? false, currentVolume: snap.volume ?? 50)
         }
+    }
+
+    /// 媒体键音量步进基准：静音态优先静音前记忆；记忆未知时回退 0（从最小一档开始）。
+    private func mediaKeyVolumeBase(from snapshot: MonitorSnapshot) -> Int {
+        if snapshot.muted == true {
+            return VolumeMemory.effectiveVolume(
+                volume: snapshot.volume,
+                muted: true,
+                remembered: snapshot.lastNonZeroVolume) ?? 0
+        }
+        return snapshot.volume ?? 50
     }
 
     private func handleBrightnessMediaKey(direction: Int, snapshot: MonitorSnapshot) {

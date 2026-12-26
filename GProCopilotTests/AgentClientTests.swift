@@ -187,10 +187,38 @@ final class AgentClientTests: XCTestCase {
             XCTAssertEqual(event.volume, 55)
             XCTAssertEqual(event.muted, false)
             XCTAssertEqual(event.backlight, 70)
+            XCTAssertEqual(event.lastNonZeroVolume, 24)
             expectation.fulfill()
         }
-        transport.push(#"{"t":"ev","ev":"state","b":{"seq":3,"ts":1000,"source":"device","values":{"volume":55,"muted":false,"backlight":70}}}"#)
+        transport.push(#"{"t":"ev","ev":"state","b":{"seq":3,"ts":1000,"source":"device","values":{"volume":55,"muted":false,"backlight":70,"lastNonZeroVolume":24}}}"#)
         wait(for: [expectation], timeout: 2)
+    }
+
+    func testStateEventParsesOptionalLastNonZeroVolumeSafely() {
+        let present = AgentStateEvent(json: [
+            "seq": 1, "ts": 2, "source": "device",
+            "values": ["volume": 0, "muted": true, "lastNonZeroVolume": 24],
+        ])
+        XCTAssertEqual(present?.lastNonZeroVolume, 24)
+
+        let absent = AgentStateEvent(json: [
+            "seq": 1, "ts": 2, "source": "device",
+            "values": ["volume": 55, "muted": false],
+        ])
+        XCTAssertNil(absent?.lastNonZeroVolume)
+
+        for invalid in [0, -3] {
+            let event = AgentStateEvent(json: [
+                "seq": 1, "ts": 2, "source": "device",
+                "values": ["volume": 0, "muted": true, "lastNonZeroVolume": invalid],
+            ])
+            XCTAssertNil(event?.lastNonZeroVolume)
+        }
+        let boolean = AgentStateEvent(json: [
+            "seq": 1, "ts": 2, "source": "device",
+            "values": ["volume": 0, "muted": true, "lastNonZeroVolume": true],
+        ])
+        XCTAssertNil(boolean?.lastNonZeroVolume)
     }
 
     func testUnknownEventIsIgnored() throws {

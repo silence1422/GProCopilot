@@ -5,15 +5,22 @@ struct SavedDeviceControlState: Codable, Equatable, Sendable {
     var backlight: Int?
     var volume: Int?
     var muted: Bool?
+    /// 静音前最近一次有效非零音量；nil 表示未知或已清空。
+    var lastNonZeroVolume: Int? = nil
 
     var isEmpty: Bool {
-        backlight == nil && volume == nil && muted == nil
+        backlight == nil && volume == nil && muted == nil && lastNonZeroVolume == nil
     }
 
     mutating func merge(_ newer: SavedDeviceControlState) {
         if let backlight = newer.backlight { self.backlight = backlight }
         if let volume = newer.volume { self.volume = volume }
         if let muted = newer.muted { self.muted = muted }
+        if newer.muted == false, newer.volume == 0 {
+            self.lastNonZeroVolume = nil
+        } else if let remembered = VolumeMemory.normalizedReported(newer.lastNonZeroVolume) {
+            self.lastNonZeroVolume = remembered
+        }
     }
 }
 

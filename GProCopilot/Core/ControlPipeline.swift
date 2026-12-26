@@ -194,6 +194,8 @@ actor ControlPipeline {
     ] + eqFields)
     private var confirmedLightValues: [MonitorField: MonitorValue] = [:]
     private var _confirmedControlState = SavedDeviceControlState()
+    /// 静音前最近一次有效非零音量记忆；只由确认回读/连接种子化更新，不进入乐观写入。
+    private var lastNonZeroVolume: Int?
     private var lightWriteInProgress = false
     private var lightWriteWaiters: [CheckedContinuation<Void, Never>] = []
     /// 最近一次背光写入完成时间；用于丢弃松手后迟到的设备广播回声。
@@ -438,6 +440,7 @@ actor ControlPipeline {
                 emitConfirmedStateIfChanged(previousConfirmed)
                 let prev = _snapshot
                 _snapshot = .empty
+                lastNonZeroVolume = nil
                 lastNotifiedHDR = nil
                 lastNotifiedHDRWasConfirmed = false
                 emitSnapshotIfChanged(prev)
@@ -468,7 +471,8 @@ actor ControlPipeline {
                let b = deviceState.backlight, (1...100).contains(b) {
                 updates[.backlight] = .int(b)
             }
-            applyReadback(updates, expectedVersions: capturedVersions, epoch: epoch)
+            applyReadback(updates, expectedVersions: capturedVersions, epoch: epoch,
+                          reportedLastNonZeroVolume: deviceState.lastNonZeroVolume)
             if !backlightEchoSuppressed,
                let b = deviceState.backlight, source == "device",
                pendingWriteVersions[.backlight] == nil {
@@ -557,20 +561,45 @@ actor ControlPipeline {
     private func applyReadback(_ updates: [MonitorField: MonitorValue],
                                expectedVersions: [MonitorField: UInt64],
                                epoch: UInt64? = nil,
-                               allowPendingForVersion: UInt64? = nil) {
+                               allowPendingForVersion: UInt64? = nil,
+                               reportedLastNonZeroVolume: Int? = nil,
+                               clearsMemoryOnZero: Bool = false) {
         if let epoch, epoch != sessionEpoch { return }
         let prev = _snapshot
         let prevConfirmed = _confirmedControlState
         var signalDomainRefreshed = false
+        var acceptedVolumeState = false
+        var acceptedVolumeField = false
         for (field, value) in updates {
             guard fieldVersions[field] == expectedVersions[field] else { continue }
             if let pendingVer = pendingWriteVersions[field], pendingVer != allowPendingForVersion {
                 continue
             }
             _snapshot[field] = value
+            if field == .volume {
+                acceptedVolumeState = true
+                acceptedVolumeField = true
+            } else if field == .muted {
+                acceptedVolumeState = true
+            }
             if field == .signalIsHDR { signalDomainRefreshed = true }
             if Self.lightFields.contains(field) { confirmedLightValues[field] = value }
             recordConfirmedControlField(field, value: value)
+        }
+        if acceptedVolumeState {
+            // 本批字段全部应用后再统一计算，避免 volume=0 与 muted=true 的字典遍历顺序影响记忆。
+            var reconciled = VolumeMemory.reconcile(
+                current: lastNonZeroVolume,
+                volume: _snapshot.volume,
+                muted: _snapshot.muted,
+                reported: reportedLastNonZeroVolume,
+                volumeConfirmed: acceptedVolumeField)
+            if clearsMemoryOnZero, _snapshot.volume == 0 {
+                reconciled = nil
+            }
+            lastNonZeroVolume = reconciled
+            _snapshot.lastNonZeroVolume = reconciled
+            _confirmedControlState.lastNonZeroVolume = reconciled
         }
         emitSnapshotIfChanged(prev, signalDomainRefreshed: signalDomainRefreshed)
         emitConfirmedStateIfChanged(prevConfirmed)
@@ -641,7 +670,8 @@ actor ControlPipeline {
                     if let v = st.volume { updates[.volume] = .int(v) }
                     if let m = st.muted { updates[.muted] = .bool(m) }
                     if let b = st.backlight { updates[.backlight] = .int(b) }
-                    applyReadback(updates, expectedVersions: startVersions, epoch: startEpoch)
+                    applyReadback(updates, expectedVersions: startVersions, epoch: startEpoch,
+                                  reportedLastNonZeroVolume: st.lastNonZeroVolume)
                     let sound = try await soundFetch
                     applyReadback(soundUpdates(sound),
                                   expectedVersions: startVersions, epoch: startEpoch)
@@ -651,7 +681,8 @@ actor ControlPipeline {
                     if let v = st.volume { updates[.volume] = .int(v) }
                     if let m = st.muted { updates[.muted] = .bool(m) }
                     if let b = st.backlight { updates[.backlight] = .int(b) }
-                    applyReadback(updates, expectedVersions: startVersions, epoch: startEpoch)
+                    applyReadback(updates, expectedVersions: startVersions, epoch: startEpoch,
+                                  reportedLastNonZeroVolume: st.lastNonZeroVolume)
                 }
 
             case .overview:
@@ -668,7 +699,8 @@ actor ControlPipeline {
                     if let v = st.volume { updates[.volume] = .int(v) }
                     if let m = st.muted { updates[.muted] = .bool(m) }
                     if let b = st.backlight { updates[.backlight] = .int(b) }
-                    applyReadback(updates, expectedVersions: startVersions, epoch: startEpoch)
+                    applyReadback(updates, expectedVersions: startVersions, epoch: startEpoch,
+                                  reportedLastNonZeroVolume: st.lastNonZeroVolume)
                 }
                 await refreshSignalDomain(caps, startVersions: startVersions, epoch: startEpoch)
 
@@ -884,7 +916,9 @@ actor ControlPipeline {
             if let m = confirmed.muted { updates[.muted] = .bool(m) }
             applyReadback(updates,
                           expectedVersions: [.volume: version, .muted: version],
-                          allowPendingForVersion: version)
+                          allowPendingForVersion: version,
+                          reportedLastNonZeroVolume: confirmed.lastNonZeroVolume,
+                          clearsMemoryOnZero: value == 0)
         } catch {
             rollback(previous, version: version)
             emit(.log("音量写入失败：\(error.localizedDescription)"))
@@ -918,7 +952,8 @@ actor ControlPipeline {
             if !updates.isEmpty {
                 applyReadback(updates,
                               expectedVersions: [.muted: ver, .volume: ver],
-                              epoch: capturedEpoch)
+                              epoch: capturedEpoch,
+                              reportedLastNonZeroVolume: confirmed.lastNonZeroVolume)
             }
             if muted == false {
                 scheduleUnmuteReadback(epoch: capturedEpoch,
@@ -980,7 +1015,29 @@ actor ControlPipeline {
         guard !updates.isEmpty else { return }
         applyReadback(updates,
                       expectedVersions: [.muted: mutedVersion, .volume: volumeVersion],
-                      epoch: epoch)
+                      epoch: epoch,
+                      reportedLastNonZeroVolume: state.lastNonZeroVolume)
+    }
+
+    /// 用设备持久化的静音前音量种子化 UI/步进记忆；不会写入设备或参与连接恢复写计划。
+    func seedLastNonZeroVolume(_ value: Int?,
+                               currentVolume: Int? = nil,
+                               currentMuted: Bool? = nil) {
+        guard lastNonZeroVolume == nil,
+              let value = VolumeMemory.normalizedReported(value) else { return }
+        let volume = currentVolume ?? _snapshot.volume
+        let muted = currentMuted ?? _snapshot.muted
+        guard let seeded = VolumeMemory.reconcile(current: value,
+                                                   volume: volume,
+                                                   muted: muted),
+              seeded > 0 else { return }
+        let prev = _snapshot
+        let prevConfirmed = _confirmedControlState
+        lastNonZeroVolume = seeded
+        _snapshot.lastNonZeroVolume = seeded
+        _confirmedControlState.lastNonZeroVolume = seeded
+        emitSnapshotIfChanged(prev)
+        emitConfirmedStateIfChanged(prevConfirmed)
     }
 
     // MARK: - 声音与 USB-C

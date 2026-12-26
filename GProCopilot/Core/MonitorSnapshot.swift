@@ -119,6 +119,8 @@ struct MonitorSnapshot: Equatable, Sendable {
     // 音频
     var volume: Int?
     var muted: Bool?
+    /// 静音前最近一次有效非零音量记忆；仅用于 UI/步进，不是设备真值字段。
+    var lastNonZeroVolume: Int? = nil
 
     // 声音预设
     var soundMode: Int?

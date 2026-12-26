@@ -493,6 +493,10 @@ final class AppState: ObservableObject {
 
         let currentDevice = try? await session.fetchState()
         guard isStillCurrent() else { return }
+        await pipeline.seedLastNonZeroVolume(
+            saved.lastNonZeroVolume,
+            currentVolume: currentDevice?.volume ?? snapshot.volume,
+            currentMuted: currentDevice?.muted ?? snapshot.muted)
         let currentState = SavedDeviceControlState(
             backlight: currentDevice?.backlight ?? snapshot.backlight,
             volume: currentDevice?.volume ?? snapshot.volume,
@@ -766,7 +770,15 @@ final class AppState: ObservableObject {
         scheduleHDRToggleCompletion(after: hdrRenegotiationDelay)
     }
     var isCustomColorTemp: Bool { snapshot.colorTemp == 3 }
+    /// 设备回报的真实音量（静音态可能为 0）；用于防闪烁判定、恢复与底层回读。
     var monitorVolume: Int? { snapshot.volume }
+    /// 静音态下滑块/步进使用的有效音量：优先使用静音前记忆，不改变设备真值语义。
+    var effectiveMonitorVolume: Int? {
+        VolumeMemory.effectiveVolume(
+            volume: snapshot.volume,
+            muted: snapshot.muted,
+            remembered: snapshot.lastNonZeroVolume)
+    }
     var monitorMuted: Bool? { snapshot.muted }
     var monitorBrightnessValue: Int? {
         MonitorBrightnessResolver.resolve(

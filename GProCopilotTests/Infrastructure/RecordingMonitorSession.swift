@@ -6,6 +6,7 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
     var settings: [String: String] = [:]
     var systemSettings: [String: String] = [:]
     var writes: [String] = []
+    var volumeUnmuteFlags: [Bool] = []
     var reads: [[String]] = []
     var stateReads = 0
     var failWrites = false
@@ -127,6 +128,7 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
             }
         }
         try record("volume=\(value)")
+        volumeUnmuteFlags.append(unmute)
         return MonitorDeviceState(volume: value, muted: false, backlight: nil)
     }
     func setMuted(_ muted: Bool) async throws -> MonitorDeviceState {

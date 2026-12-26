@@ -102,6 +102,8 @@ struct MonitorDeviceState: Equatable, Sendable {
     var backlight: Int?
     /// 仅在信号源刷新时请求；nil 表示本次没有探测。
     var desktopActive: Bool?
+    /// 设备端维护的静音前非零音量记忆；旧 Agent 缺省为 nil。
+    var lastNonZeroVolume: Int? = nil
 }
 
 /// 声音预设的当前状态（jsonstore moduleid = 4 的激活行 + 输出设备镜像）。

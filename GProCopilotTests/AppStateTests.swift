@@ -848,6 +848,58 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(state.snapshot.volume, 40)
     }
 
+    func testEffectiveMonitorVolumeUsesMemoryWhileMutedAndKeepsDeviceTruth() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setDeviceState(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60,
+                               lastNonZeroVolume: 40))
+        let state = makeState(session)
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+        state.refreshMonitorVolume()
+        await eventually {
+            state.snapshot.volume == 0
+                && state.snapshot.muted == true
+                && state.snapshot.lastNonZeroVolume == 40
+        }
+
+        XCTAssertEqual(state.monitorVolume, 0, "monitorVolume 必须保持设备真值")
+        XCTAssertEqual(state.effectiveMonitorVolume, 40,
+                       "静音态有效显示/步进值应使用静音前记忆")
+    }
+
+    func testConnectionRestoreSeedsPersistedLastNonZeroWithoutWritingVolume() async {
+        let suite = "AppStateTests.SeedMemory.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MonitorConnectionPreferences.save(SavedMonitor(
+            host: "127.0.0.1", port: 39876, deviceId: "dev-1",
+            model: "G Pro 27U 2026", adbSerial: nil,
+            packageName: "com.silencelee.agent"
+        ), to: defaults)
+        let store = DeviceControlStateStore(defaults: defaults)
+        store.save(SavedDeviceControlState(
+            backlight: nil, volume: 0, muted: true, lastNonZeroVolume: 35),
+            for: "dev-1")
+
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setDeviceState(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let state = AppState(session: session, defaults: defaults,
+                             isMonitorAttached: { true },
+                             persistStateDebounce: .milliseconds(20))
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+        state.connection.onConnected?()
+        await eventually { state.snapshot.lastNonZeroVolume == 35 }
+
+        XCTAssertEqual(state.effectiveMonitorVolume, 35)
+        XCTAssertEqual(state.monitorVolume, 0)
+        let writes = await session.writes
+        XCTAssertFalse(writes.contains { $0.hasPrefix("volume=") },
+                       "持久化记忆只能种子化 UI/步进，不得触发音量写入：\(writes)")
+    }
+
     func testLiveVolumeDragDoesNotUpdateSnapshotAndIgnoresDeviceBroadcast() async {
         let suite = "AppStateTests.LiveVolumeDrag.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!

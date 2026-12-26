@@ -152,6 +152,7 @@ actor MonitorSession: MonitorSessionProtocol {
         state.volume = event.volume
         state.muted = event.muted
         state.backlight = event.backlight
+        state.lastNonZeroVolume = event.lastNonZeroVolume
         publish(.deviceState(state, source: event.source))
     }
 
@@ -527,6 +528,10 @@ actor MonitorSession: MonitorSessionProtocol {
         }
         if let desktop = map["desktopActive"] as? Bool {
             state.desktopActive = desktop
+        }
+        if let number = map["lastNonZeroVolume"] as? NSNumber,
+           CFGetTypeID(number) != CFBooleanGetTypeID() {
+            state.lastNonZeroVolume = VolumeMemory.normalizedReported(number.intValue)
         }
         return state
     }

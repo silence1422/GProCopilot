@@ -378,6 +378,94 @@ final class InputCoordinatorTests: XCTestCase {
         XCTAssertEqual(hud.count, 1)
     }
 
+    func testMutedMediaKeyVolumeUpUsesRememberedVolumeAndUnmutes() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setDeviceState(
+            MonitorDeviceState(volume: 0, muted: true, backlight: nil,
+                               lastNonZeroVolume: 40))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.refresh(.audio)
+        let snapshot = await pipeline.snapshot
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.canControlProvider = { true }
+        coord.snapshotProvider = { snapshot }
+        var hud: [(String, String, Double, String)] = []
+        coord.showLevelHUD = { hud.append(($0, $1, $2, $3)) }
+
+        await coord.handleMediaKeyTrigger(.volumeUp)
+
+        let deadline = Date().addingTimeInterval(2)
+        while await session.writes.isEmpty && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let writes = await session.writes
+        XCTAssertEqual(writes, ["volume=44"], "静音态音量加应基于静音前 40 步进到 44")
+        let flags = await session.volumeUnmuteFlags
+        XCTAssertEqual(flags, [true], "静音态调音量应携带 unmute=true")
+        XCTAssertEqual(hud.first?.3, "44%")
+        let final = await pipeline.snapshot
+        XCTAssertEqual(final.muted, false)
+        XCTAssertEqual(final.volume, 44)
+        XCTAssertEqual(final.lastNonZeroVolume, 44)
+    }
+
+    func testMutedMediaKeyVolumeDownUsesRememberedVolumeAndUnmutes() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setDeviceState(
+            MonitorDeviceState(volume: 0, muted: true, backlight: nil,
+                               lastNonZeroVolume: 40))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.refresh(.audio)
+        let snapshot = await pipeline.snapshot
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.canControlProvider = { true }
+        coord.snapshotProvider = { snapshot }
+        var hud: [(String, String, Double, String)] = []
+        coord.showLevelHUD = { hud.append(($0, $1, $2, $3)) }
+
+        await coord.handleMediaKeyTrigger(.volumeDown)
+
+        let deadline = Date().addingTimeInterval(2)
+        while await session.writes.isEmpty && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let writes = await session.writes
+        XCTAssertEqual(writes, ["volume=31"], "静音态音量减应基于静音前 40 减一档到 31")
+        let flags = await session.volumeUnmuteFlags
+        XCTAssertEqual(flags, [true])
+        XCTAssertEqual(hud.first?.3, "31%")
+    }
+
+    func testMutedMediaKeyVolumeUpFallsBackToZeroWhenMemoryUnknown() async {
+        for remembered in [nil, 0] {
+            let session = RecordingMonitorSession()
+            await session.setConnected()
+            await session.setDeviceState(
+                MonitorDeviceState(volume: 0, muted: true, backlight: nil,
+                                   lastNonZeroVolume: remembered))
+            let pipeline = ControlPipeline(session: session)
+            await pipeline.refresh(.audio)
+            let snapshot = await pipeline.snapshot
+            let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+            coord.canControlProvider = { true }
+            coord.snapshotProvider = { snapshot }
+            coord.showLevelHUD = { _, _, _, _ in }
+
+            await coord.handleMediaKeyTrigger(.volumeUp)
+
+            let deadline = Date().addingTimeInterval(2)
+            while await session.writes.isEmpty && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            let writes = await session.writes
+            XCTAssertEqual(writes, ["volume=6"], "未知记忆时从 0 步进最小一档")
+            let flags = await session.volumeUnmuteFlags
+            XCTAssertEqual(flags, [true])
+        }
+    }
+
     func testExternalOnlyBrightnessKeyUsesExternalTargetAndHUD() async {
         let session = RecordingMonitorSession()
         await session.setConnected()

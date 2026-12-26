@@ -347,6 +347,39 @@ final class MonitorSessionTests: XCTestCase {
         XCTAssertTrue(mock.sentCommands.contains { $0.0 == "pq.refresh" })
     }
 
+    func testFetchStateParsesOptionalLastNonZeroVolume() async throws {
+        let mock = MockAgentClientSession()
+        mock.serverCaps = nil
+        var payloads: [[String: Any]] = [
+            ["volume": 0, "muted": true, "backlight": 80, "lastNonZeroVolume": 24],
+            ["volume": 40, "muted": false, "backlight": 80],
+            ["volume": 0, "muted": true, "backlight": 80, "lastNonZeroVolume": 0],
+            ["volume": 0, "muted": true, "backlight": 80, "lastNonZeroVolume": true],
+        ]
+        mock.commandHandler = { cmd, _ in
+            guard cmd == "state", !payloads.isEmpty else {
+                return AgentCommandResult(body: [:])
+            }
+            return AgentCommandResult(body: payloads.removeFirst())
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        let muted = try await session.fetchState()
+        XCTAssertEqual(muted.volume, 0)
+        XCTAssertEqual(muted.muted, true)
+        XCTAssertEqual(muted.lastNonZeroVolume, 24)
+
+        let unmuted = try await session.fetchState()
+        XCTAssertNil(unmuted.lastNonZeroVolume, "旧 Agent 缺少字段应解析为 nil")
+
+        let zero = try await session.fetchState()
+        XCTAssertNil(zero.lastNonZeroVolume, "0 不是有效记忆")
+
+        let boolean = try await session.fetchState()
+        XCTAssertNil(boolean.lastNonZeroVolume, "布尔值不得解析为音量记忆")
+    }
+
     func testCommandsFailWhenNotConnected() async {
         let mock = MockAgentClientSession()
         let session = MonitorSession(factory: MockFactory(mock))
@@ -374,6 +407,7 @@ final class MonitorSessionTests: XCTestCase {
             for await event in stream {
                 if case .deviceState(let st, let source) = event,
                    st.volume == 55, source == "device" {
+                    XCTAssertEqual(st.lastNonZeroVolume, 24)
                     expectation.fulfill()
                     break
                 }
@@ -382,7 +416,8 @@ final class MonitorSessionTests: XCTestCase {
 
         mock.stateEventHandler?(AgentStateEvent(
             seq: 1, ts: 1000, source: "device",
-            volume: 55, muted: false, backlight: 70))
+            volume: 55, muted: false, backlight: 70,
+            lastNonZeroVolume: 24))
 
         await fulfillment(of: [expectation], timeout: 2.0)
         task.cancel()

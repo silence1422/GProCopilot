@@ -38,6 +38,8 @@ final class ControlPipelineTests: XCTestCase {
         func setDeviceStateResponse(_ value: MonitorDeviceState) { deviceStateResponse = value }
         var muteResponse: MonitorDeviceState?
         func setMuteResponse(_ value: MonitorDeviceState?) { muteResponse = value }
+        var volumeResponse: MonitorDeviceState?
+        func setVolumeResponse(_ value: MonitorDeviceState?) { volumeResponse = value }
         var fetchStateCalls = 0
         var failNextWrite = false
         var jniSetCalls: [(String, Int, Int)] = []
@@ -157,6 +159,7 @@ final class ControlPipelineTests: XCTestCase {
                 throw MonitorSessionError.commandFailed("volume failed")
             }
             volumeSetCalls.append((value, unmute))
+            if let volumeResponse { return volumeResponse }
             return MonitorDeviceState(volume: value, muted: false, backlight: nil)
         }
 
@@ -2609,6 +2612,242 @@ final class ControlPipelineTests: XCTestCase {
         let snap = await pipeline.snapshot
         XCTAssertEqual(snap.freesync, true)
         XCTAssertEqual(snap.mode320Hz, false)
+    }
+
+    // MARK: - 静音前音量记忆
+
+    func testMutedStatePreservesLastNonZeroVolumeWithOldAgentNil() async {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 24, muted: false, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        var snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.lastNonZeroVolume, 24)
+
+        // 旧版 v2.0 Agent：静音回报 volume=0/muted=true 且没有 lastNonZeroVolume 字段。
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        await pipeline.refresh(.audio)
+        snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.volume, 0)
+        XCTAssertEqual(snapshot.muted, true)
+        XCTAssertEqual(snapshot.lastNonZeroVolume, 24, "旧 Agent 的 nil 不得清空本地记忆")
+
+        await session.emitDeviceState(
+            MonitorDeviceState(volume: 0, muted: true, backlight: nil))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.lastNonZeroVolume, 24, "旧 Agent 推送事件缺少字段也不得清空")
+    }
+
+    func testReportedLastNonZeroSeedsMemoryAndUnmutedZeroClears() async {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60,
+                               lastNonZeroVolume: 24))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        var snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.lastNonZeroVolume, 24, "新 Agent 上报值应在本地未知时补充记忆")
+
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: false, backlight: 60,
+                               lastNonZeroVolume: 24))
+        await pipeline.refresh(.audio)
+        snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.muted, false)
+        XCTAssertNil(snapshot.lastNonZeroVolume, "未静音且音量为 0 时清空记忆")
+        let confirmed = await pipeline.confirmedControlState
+        XCTAssertNil(confirmed.lastNonZeroVolume)
+    }
+
+    func testSlowAudioRefreshCannotOverwriteNewerLastNonZeroVolume() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 24, muted: false, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        // 旧静音状态发起慢刷新，返回时会携带过期 reported 记忆 12。
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60,
+                               lastNonZeroVolume: 12))
+        await session.setReadDelay(150_000_000)
+        let slowRefresh = Task { await pipeline.refresh(.audio) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        await session.setReadDelay(0)
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 28, muted: false, backlight: 60,
+                               lastNonZeroVolume: 28))
+        try await pipeline.setVolume(28, debounceMs: 0)
+        let afterWrite = await pipeline.snapshot
+        XCTAssertEqual(afterWrite.volume, 28)
+        XCTAssertEqual(afterWrite.lastNonZeroVolume, 28)
+
+        await slowRefresh.value
+        let final = await pipeline.snapshot
+        XCTAssertEqual(final.volume, 28)
+        XCTAssertEqual(final.lastNonZeroVolume, 28, "版本过期的慢刷新不得覆盖新记忆")
+    }
+
+    func testFailedVolumeWriteRollbackPreservesLastNonZeroVolume() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 24, muted: false, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        await session.setFailNextWrite(true)
+        try await pipeline.setVolume(0, debounceMs: 0)
+        let snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.volume, 24)
+        XCTAssertEqual(snapshot.muted, false)
+        XCTAssertEqual(snapshot.lastNonZeroVolume, 24, "失败回滚不应丢失静音前记忆")
+    }
+
+    func testDisconnectClearsLastNonZeroVolume() async {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 24, muted: false, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let initialSnapshot = await pipeline.snapshot
+        XCTAssertEqual(initialSnapshot.lastNonZeroVolume, 24)
+
+        await session.setDisconnected()
+        await waitUntil { await pipeline.snapshot == .empty }
+        let snapshot = await pipeline.snapshot
+        XCTAssertNil(snapshot.lastNonZeroVolume, "断连后清空记忆，防止跨设备串扰")
+        let confirmed = await pipeline.confirmedControlState
+        XCTAssertEqual(confirmed, SavedDeviceControlState())
+    }
+
+    func testMutedVolumeSetSendsUnmuteAndUpdatesLastNonZeroVolume() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60,
+                               lastNonZeroVolume: 24))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        try await pipeline.setVolume(28, debounceMs: 0)
+        let calls = await session.volumeSetCalls
+        XCTAssertEqual(calls.last?.0, 28)
+        XCTAssertEqual(calls.last?.1, true, "静音态调音量应携带 unmute=true")
+        let snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.volume, 28)
+        XCTAssertEqual(snapshot.muted, false)
+        XCTAssertEqual(snapshot.lastNonZeroVolume, 28)
+    }
+
+    func testSeedLastNonZeroVolumeUsesCurrentStateAndNeverWrites() async {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+
+        await pipeline.seedLastNonZeroVolume(
+            24, currentVolume: 0, currentMuted: true)
+        var snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.lastNonZeroVolume, 24)
+        let confirmed = await pipeline.confirmedControlState
+        XCTAssertEqual(confirmed.lastNonZeroVolume, 24)
+        let writes = await session.volumeSetCalls
+        XCTAssertTrue(writes.isEmpty, "种子化只更新 UI/步进记忆，不得写设备")
+
+        let session2 = FakeSession()
+        await session2.setConnected()
+        let pipeline2 = ControlPipeline(session: session2)
+        await pipeline2.start()
+        await pipeline2.seedLastNonZeroVolume(
+            24, currentVolume: 20, currentMuted: false)
+        snapshot = await pipeline2.snapshot
+        XCTAssertEqual(snapshot.lastNonZeroVolume, 20, "未静音时以当前真实音量为准")
+    }
+
+    func testUnmuteConfirmationOmittingVolumePreservesLastNonZeroVolume() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60,
+                               lastNonZeroVolume: 40))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(5_000_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: nil, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+
+        let snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.muted, false)
+        XCTAssertEqual(snapshot.volume, 0)
+        XCTAssertEqual(snapshot.lastNonZeroVolume, 40,
+                       "仅 muted 被接受时，旧的 volume=0 不得误清空静音前记忆")
+    }
+
+    func testExplicitZeroVolumeClearsMemoryEvenWhenDeviceReportsMuted() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 40, muted: false, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        await session.setVolumeResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: nil))
+
+        try await pipeline.setVolume(0, debounceMs: 0)
+
+        let snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.volume, 0)
+        XCTAssertEqual(snapshot.muted, true)
+        XCTAssertNil(snapshot.lastNonZeroVolume,
+                     "显式写入 0 成功应清空静音前记忆，即使设备同时回报 muted=true")
+        let confirmed = await pipeline.confirmedControlState
+        XCTAssertNil(confirmed.lastNonZeroVolume)
+    }
+
+    func testVolumeOnlyReadbackRecordsOrClearsBasedOnConfirmedMutedState() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 40, muted: false, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        await session.emitDeviceState(
+            MonitorDeviceState(volume: 20, muted: nil, backlight: nil))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        var snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.volume, 20)
+        XCTAssertEqual(snapshot.lastNonZeroVolume, 20)
+
+        await session.emitDeviceState(
+            MonitorDeviceState(volume: 0, muted: nil, backlight: nil))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.volume, 0)
+        XCTAssertEqual(snapshot.muted, false)
+        XCTAssertNil(snapshot.lastNonZeroVolume, "仅在 volume 被确认且已是非静音时归零才清空")
     }
 }
 
